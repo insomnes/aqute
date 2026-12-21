@@ -40,22 +40,25 @@ async def test_invalid_submission_batch_does_not_consume_input(collect, batch_si
 @pytest.mark.parametrize("collect", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("batch_size", [None, 4])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_submission_batch_gives_ready_coroutines_a_turn(
-    collect, asynchronous, batch_size
+    collect, asynchronous, batch_size, retry_mode
 ):
     """Even unbounded submission must give ready coroutines a turn after a batch."""
     produced = 0
-    observer = None
+    first_batch_size = None
 
-    async def observe():
-        return produced
+    def observe():
+        nonlocal first_batch_size
+        first_batch_size = produced
 
     def source():
-        nonlocal produced, observer
+        nonlocal produced
         for value in range(9):
             produced += 1
-            if observer is None:
-                observer = asyncio.create_task(observe())
+            if produced == 1:
+                # An eager task would run immediately, before the producer yields.
+                asyncio.get_running_loop().call_soon(observe)
             yield value
 
     async def async_source():
@@ -64,15 +67,20 @@ async def test_submission_batch_gives_ready_coroutines_a_turn(
 
     items = async_source() if asynchronous else source()
     options = {} if batch_size is None else {"submission_batch_size": batch_size}
-    engine = Aqute(echo, 2, input_task_queue_size=0, result_queue=asyncio.Queue(0))
+    engine = Aqute(
+        echo,
+        2,
+        input_task_queue_size=0,
+        result_queue=asyncio.Queue(0),
+        retry_mode=retry_mode,
+    )
     async with asyncio.timeout(1):
         if collect:
             results = await engine.process_all(items, **options)
         else:
             async with engine.iter_results(items, **options) as stream:
                 results = [result async for result in stream]
-        assert observer is not None
-        assert await observer == (1 if batch_size is None else batch_size)
+        assert first_batch_size == (1 if batch_size is None else batch_size)
     assert [
         result.result for result in sorted(results, key=lambda task: task.data)
     ] == list(range(9))
