@@ -162,3 +162,38 @@ async def test_stop_waits_for_all_handler_cleanup():
             await started.get()
         await foreman.stop()
     assert sorted(cleaned) == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_custom_retry_filter_controls_direct_foreman_attempts():
+    """A Foreman caller can permit a retry without setting an engine budget."""
+    first = ValueError("retry")
+    last = ValueError("stop")
+    failures = iter([first, last])
+    seen = []
+    delays = []
+
+    async def handler(_value: int) -> int:
+        raise next(failures)
+
+    def retry_filter(task: AquteTask) -> bool:
+        seen.append(task.error)
+        return task.error is first
+
+    def retry_delay(attempt: int, error: Exception) -> float:
+        delays.append((attempt, error))
+        return 0
+
+    foreman = Foreman(handler, 1, retry_filter=retry_filter, retry_delay=retry_delay)
+    item = AquteTask(7, "input")
+    async with asyncio.timeout(2):
+        foreman.start()
+        try:
+            await foreman.add_task(item)
+            result = await foreman.get_handled_task()
+        finally:
+            await foreman.stop()
+
+    assert result is item and result.error is last
+    assert seen == [first, last]
+    assert delays == [(1, first)]

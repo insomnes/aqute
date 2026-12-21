@@ -69,22 +69,19 @@ cooperate with cancellation; it cannot forcibly terminate them.
 Aqute closes started generator sources. Callers own other source resources,
 including custom iterators with `close()` or `aclose()` methods.
 
-With `retry_mode="requeue"`, a cancellation request on the task waiting for
-a result in `process_all()` or `anext(results)` prevents new handler calls.
-This includes attempts that receive a rate-limit permit during cancellation.
-The limiter can still charge the permit. Between reads, the application owns
-the yielded result. Cancelling the consumer then stops dispatch when it exits
-the context. Already started handlers can have side effects. When the helper
-initiates shutdown, it closes dispatch and waits for source cleanup before
-cancelling the run. Source cleanup must therefore be able to finish without
-waiting for handler cancellation, even if cleanup raises an error.
+With `retry_mode="requeue"`, shutdown order depends on what stops the stream.
 
-If the producer detects a source failure before helper shutdown starts, it
-immediately requests cancellation of the requeue run, even while the consumer
-holds a result. A concurrent `finish()` reports the interrupted run as
-`AquteError`. The helper raises the source error after cleanup, on the next
-read or at context exit. Handler cleanup errors still take precedence.
-Normal source exhaustion lets queued work and delayed retries finish.
+| Trigger | What happens |
+| --- | --- |
+| Cancellation while `process_all()` or `anext(results)` waits for a result | No new handler can start after the cancellation request, even if a limiter grants a permit. The limiter can still charge that permit. |
+| Cancellation between reads or an early `break` | New handler calls stop when the consumer exits the context. |
+| The source fails before helper shutdown starts | The producer immediately requests cancellation of the run, even if the consumer holds a result. A concurrent `finish()` raises `AquteError`. The next read or context exit raises the source error after cleanup. |
+| The source runs out of items | Queued work and delayed retries finish normally. |
+
+When the helper initiates shutdown, it stops new handler calls, waits for
+source cleanup, then cancels the workers. Source cleanup must be able to finish
+without waiting for handler cancellation. Handlers that already started can
+have side effects. Handler cleanup errors take precedence over source errors.
 
 Use each context and iterator once, and consume results inside the context.
 For one result at a time, call `await anext(results)` on the yielded iterator.
@@ -130,12 +127,14 @@ retains at most `I + 2*R + W + 3` input/result items, including pending admissio
 the collector-held result, and the currently yielded item. The default helper
 bound is `4*W + 3` items. The internal worker-result queue uses capacity `R` too.
 
-With `retry_mode="requeue"`, Aqute admits a new task when fewer than `I` tasks
-are ready and fewer than `W + I` tasks are ready, delayed, or assigned to a
-worker. Each admitted task holds one slot through all attempts until its terminal
-result enters the internal result queue. Due retries can use their existing slots
-even when the ready queue has reached `I`. When `I` is unlimited, both admission
-limits are disabled. The same overall buffering bound applies for finite queues.
+With `retry_mode="requeue"` and finite input capacity, both limits apply to new input.
+
+- Fewer than `I` tasks are ready for a worker.
+- Fewer than `W + I` tasks are ready, delayed, or assigned to a worker in total.
+
+Each task holds one slot until its terminal result enters the internal result
+queue. A due retry reuses its slot even if `I` tasks are already ready. The
+overall buffering bound stays the same. Unlimited input disables both limits.
 
 This is an item-count bound, not a byte limit. It excludes items retained by the
 source or caller and the growing list returned by `process_all()`. A queue size of
@@ -186,16 +185,21 @@ The failed-attempt number is 1-based. The callback runs only when another attemp
 is permitted. The default delay is zero. The [retry example](retry_progress.md)
 contains a capped exponential-backoff callback with jitter.
 
-The default `retry_mode="inline"` keeps the task with its worker throughout
-the delay. With `retry_mode="requeue"`, the worker can process other work during
-the delay. When the delay expires, the same task joins the tail of ready work at
-its priority. A zero delay makes it ready immediately. Without priority, ready
-tasks run in queue order. Any free worker can take a retry. A per-worker limiter
-uses the assigned worker's bucket on that attempt.
+Suppose one worker handles A while B waits at the same priority. A fails once.
 
-Set the mode on `Aqute` for batch, streaming, or manual processing. For example,
-this engine retries each failed `fetch` call once and shares a rate limit across
-all four workers:
+| Retry mode | Handler order | What the worker does |
+| --- | --- | --- |
+| `"inline"` (default) | A → A → B | Keeps A during the delay and retries it before taking B. |
+| `"requeue"` | A → B → A | Takes B while A waits for its retry. |
+
+In requeue mode, the same task joins the tail of ready work at its priority
+when the delay expires. A zero delay makes it ready immediately. Without
+priority, ready tasks run in queue order. Any free worker can take a retry.
+A per-worker limiter uses the assigned worker's bucket for that attempt.
+
+Set `retry_mode` on `Aqute` for batch, streaming, or manual processing.
+This engine retries each failed `fetch` call once and shares a rate limit across
+all four workers.
 
 ```python
 from aqute import Aqute
@@ -205,7 +209,7 @@ engine = Aqute(
     fetch,
     workers_count=4,
     retry_count=1,
-    retry_delay=lambda attempt, error: 0.25,
+    retry_delay=lambda _attempt, _error: 0.25,
     retry_mode="requeue",
     rate_limiter=TokenBucketRateLimiter(max_rate=10),
 )

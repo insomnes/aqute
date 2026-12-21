@@ -1,21 +1,18 @@
 import asyncio
-import contextlib
 import logging
-import math
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from itertools import count
 from typing import Any, Generic
 
-from aqute._retry_buffer import _RetryBuffer
+from aqute import _retry, _run
 from aqute.errors import AquteError, AquteTaskTimeoutError
 from aqute.ratelimiter import RateLimiter
 from aqute.task import AquteTask, AquteTaskQueueType, TData, TResult
 
 logger = logging.getLogger("aqute.worker")
 
-
-class _DispatchStoppedError(Exception):
-    """Worker exit when the run has stopped dispatching attempts."""
+_InputQueue = AquteTaskQueueType[TData, TResult] | _retry.RetryQueue[TData, TResult]
 
 
 @dataclass
@@ -34,7 +31,7 @@ class Worker(Generic[TData, TResult]):
         self,
         name: str,
         handle_coro: Callable[[TData], Coroutine[Any, Any, TResult]],
-        input_q: AquteTaskQueueType[TData, TResult],
+        input_q: _InputQueue[TData, TResult],
         output_q: AquteTaskQueueType[TData, TResult],
         rate_limiter: RateLimiter | None = None,
         task_timeout_seconds: int | float | None = None,
@@ -43,7 +40,7 @@ class Worker(Generic[TData, TResult]):
         retry_delay: Callable[[int, Exception], float] | None = None,
         _counters: _WorkerCounters | None = None,
         _results_changed: asyncio.Event | None = None,
-        _retry_buffer: _RetryBuffer[TData, TResult] | None = None,
+        _state: _run.State | None = None,
     ):
         self.handle_coro = handle_coro
         self.input_q = input_q
@@ -56,128 +53,88 @@ class Worker(Generic[TData, TResult]):
         self._retry_delay = retry_delay
         self._counters = _counters if _counters is not None else _WorkerCounters()
         self._results_changed = _results_changed
-        self._retry_buffer = _retry_buffer
-        self._shutdown_requested: asyncio.Event | None = None
-        self._shutdown_started: Callable[[], bool] | None = None
-        self._dispatch_stopped: Callable[[], bool] | None = None
+        self._state = _run.State() if _state is None else _state
 
     async def run(self) -> None:
-        buffer = self._retry_buffer
+        queue = self.input_q
+        if isinstance(queue, _retry.RetryQueue):
+            await self._run_requeued(queue)
+            return
         while True:
-            if buffer is None:
-                task, failed_attempts = await self.input_q.get(), 0
-            else:
-                self._check_dispatch()
-                task, failed_attempts = await buffer.get()
-                self._check_dispatch()
-            requeued = False
-            self._counters.running += 1
+            task = await queue.get()
             try:
-                logger.debug("Worker %s got task %s", self.name, task.task_id)
-                if buffer is None:
-                    await self.handle_task(task)
-                else:
-                    requeued = await self._handle_requeued_task(
-                        task, failed_attempts, buffer
-                    )
-            except asyncio.CancelledError as exc:
-                worker = asyncio.current_task()
-                assert worker is not None
-                if worker.cancelling() or (
-                    self._shutdown_started is not None and self._shutdown_started()
-                ):
-                    raise
-                # TaskGroup ignores child cancellation. Fail the run when an
-                # awaited operation cancels without a request to stop this worker.
-                raise AquteError(
-                    f"Worker {self.name} on task {task.task_id} cancelled unexpectedly"
-                ) from exc
+                await self._process(task)
             finally:
-                self._counters.running -= 1
-                if buffer is None:
-                    self.input_q.task_done()
-                else:
-                    del task
-            if requeued:
+                queue.task_done()
+                del task
+
+    async def _run_requeued(self, queue: _retry.RetryQueue[TData, TResult]) -> None:
+        while True:
+            self._state.check_dispatch()
+            task, attempt = await queue.get()
+            self._state.check_dispatch()
+            delay = await self._process(task, attempt)
+            if delay is None:
+                queue.task_done()
+            else:
+                queue.retry(task, attempt + 1, delay)
                 # Yield even when a zero-delay retry and its handler never block.
                 await asyncio.sleep(0)
+            del task
 
-    async def _handle_requeued_task(
-        self,
-        task: AquteTask[TData, TResult],
-        failed_attempts: int,
-        buffer: _RetryBuffer[TData, TResult],
-    ) -> bool:
-        await self._handle_attempt(task, is_retry=failed_attempts > 0)
-        delay = self._retry_after_attempt(task, failed_attempts + 1)
-        if delay is not None:
-            buffer.retry(task, failed_attempts + 1, delay)
-            return True
-        await self._publish_result(task)
-        buffer.task_done()
-        return False
+    async def _process(
+        self, task: AquteTask[TData, TResult], attempt: int | None = None
+    ) -> float | None:
+        """Count one occupied worker for an inline task or a requeued attempt."""
+        self._counters.running += 1
+        try:
+            logger.debug("Worker %s got task %s", self.name, task.task_id)
+            if attempt is not None:
+                return await self._handle_attempt(task, attempt)
+            await self.handle_task(task)
+            return None
+        except asyncio.CancelledError as exc:
+            worker = asyncio.current_task()
+            assert worker is not None
+            if worker.cancelling() or self._state.shutdown_started():
+                raise
+            # TaskGroup ignores child cancellation. A cancelled dependency
+            # must still fail the run when nobody requested shutdown.
+            raise AquteError(
+                f"Worker {self.name} on task {task.task_id} cancelled unexpectedly"
+            ) from exc
+        finally:
+            self._counters.running -= 1
 
     async def handle_task(self, task: AquteTask[TData, TResult]) -> None:
-        failed_attempt = 0
-        while True:
-            await self._handle_attempt(task, is_retry=failed_attempt > 0)
-            failed_attempt += 1
-            delay = self._retry_after_attempt(task, failed_attempt)
+        """Run a task, including inline retries, through result publication."""
+        for attempt in count(1):
+            delay = await self._handle_attempt(task, attempt)
             if delay is None:
-                break
+                return
             await asyncio.sleep(delay)
-        await self._publish_result(task)
-
-    def _retry_after_attempt(
-        self, task: AquteTask[TData, TResult], failed_attempt: int
-    ) -> float | None:
-        error = task.error
-        if error is None or self._retry_filter is None:
-            return None
-        task._remaining_tries -= 1
-        if not self._retry_filter(task):
-            return None
-        delay = 0.0
-        if self._retry_delay is not None:
-            delay = self._retry_delay(failed_attempt, error)
-            if not math.isfinite(delay) or delay < 0:
-                raise ValueError("retry_delay must return finite, nonnegative seconds")
-        task.error = None
-        return delay
-
-    async def _publish_result(self, task: AquteTask[TData, TResult]) -> None:
-        if task.error is None:
-            self._counters.succeeded += 1
-        else:
-            self._counters.failed += 1
-        await self.output_q.put(task)
-        if self._results_changed is not None:
-            self._results_changed.set()
 
     async def _handle_attempt(
-        self, task: AquteTask[TData, TResult], *, is_retry: bool
-    ) -> None:
+        self, task: AquteTask[TData, TResult], attempt: int
+    ) -> float | None:
+        """Publish a terminal result or return the delay before another attempt."""
         if self.rate_limiter is not None:
             await self.rate_limiter.acquire(name=self.name, task=task)
-        self._check_dispatch()
+        self._state.check_dispatch()
+
         timeout: asyncio.Timeout | None = None
         try:
             if self.task_timeout_seconds is not None and self.task_timeout_seconds <= 0:
                 raise AquteTaskTimeoutError(f"Task {task.task_id} timed out")
+            if attempt > 1:
+                self._counters.retries += 1
             if self.task_timeout_seconds is None:
-                if is_retry:
-                    self._counters.retries += 1
                 task.result = await self.handle_coro(task.data)
             else:
                 async with asyncio.timeout(self.task_timeout_seconds) as timeout:
-                    if is_retry:
-                        self._counters.retries += 1
                     task.result = await self.handle_coro(task.data)
         except Exception as exc:
-            if (
-                self._shutdown_requested is not None
-                and self._shutdown_requested.is_set()
-            ):
+            if self._state.shutdown_requested:
                 raise
             if (
                 isinstance(exc, TimeoutError)
@@ -191,9 +148,19 @@ class Worker(Generic[TData, TResult]):
             )
             task.error = exc
 
-    def _check_dispatch(self) -> None:
-        if self._dispatch_stopped is not None and self._dispatch_stopped():
-            raise _DispatchStoppedError
+        delay = _retry.next_delay(task, attempt, self._retry_filter, self._retry_delay)
+        if delay is None:
+            await self._publish_result(task)
+        return delay
+
+    async def _publish_result(self, task: AquteTask[TData, TResult]) -> None:
+        if task.error is None:
+            self._counters.succeeded += 1
+        else:
+            self._counters.failed += 1
+        await self.output_q.put(task)
+        if self._results_changed is not None:
+            self._results_changed.set()
 
 
 class Foreman(Generic[TData, TResult]):
@@ -262,20 +229,10 @@ class Foreman(Generic[TData, TResult]):
         self._retry_filter = retry_filter
         self._retry_delay = retry_delay
         self._retry_requeue = _retry_requeue
-        self._retry_buffer: _RetryBuffer[TData, TResult] | None = None
         self._counters = _WorkerCounters()
+        self._prepare_run(input_task_queue_size, output_task_queue_size)
 
-        self.in_queue: AquteTaskQueueType[TData, TResult] = self._create_task_queue(
-            input_task_queue_size
-        )
-        self.out_queue: AquteTaskQueueType[TData, TResult] = asyncio.Queue()
-        self._workers: list[Worker[TData, TResult]] = []
-
-        self._worker_run: asyncio.Task[None] | None = None
-        self._closing = asyncio.Event()
-        self.reset()
-
-    def start(self, *, _owner: asyncio.Task[None] | None = None) -> None:
+    def start(self) -> None:
         """Start worker asyncio tasks on the running event loop.
 
         Repeated calls do not start another group before cleanup resets it.
@@ -285,7 +242,7 @@ class Foreman(Generic[TData, TResult]):
         """
         if self._worker_run is None:
             self._worker_run = asyncio.create_task(
-                self._run_workers(_owner), name="aqute-workers"
+                self._run_workers(), name="aqute-workers"
             )
             changed = self._results_changed
             self._worker_run.add_done_callback(lambda _: changed.set())
@@ -306,40 +263,24 @@ class Foreman(Generic[TData, TResult]):
             asyncio.CancelledError: If the caller or worker group was cancelled.
         """
         run = self._worker_run
-        if await self._try_add_task(task):
+        if self._try_add_task(task):
             return
-        queue = self._input_queue
         if run is None:
-            await queue.put(task)
-            return
-        admission = asyncio.create_task(queue.put(task))
-        try:
-            await asyncio.wait((admission, run), return_when=asyncio.FIRST_COMPLETED)
-            if run.done():
-                await run
-                raise RuntimeError("Workers finished before the task could be queued")
-            await admission
-        finally:
-            # Some Python 3.14 releases retain this task on a pending supervisor.
-            # https://github.com/python/cpython/issues/152569
-            discard = getattr(asyncio, "future_discard_from_awaited_by", None)
-            if discard is not None:
-                discard(run, asyncio.current_task())
-            admission.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await admission
+            await self.in_queue.put(task)
+        elif not await _run.admit_while_running(self.in_queue.put(task), run):
+            await run
+            raise RuntimeError("Workers finished before the task could be queued")
 
-    async def _try_add_task(self, task: AquteTask[TData, TResult]) -> bool:
+    def _try_add_task(self, task: AquteTask[TData, TResult]) -> bool:
         """Attempt admission without waiting for capacity."""
         run = self._worker_run
         if run is not None and run.done():
-            await run
+            run.result()
             raise RuntimeError("Workers finished before the task could be queued")
-        if self._retry_buffer is not None:
-            return self._retry_buffer.try_put(task)
-        if self.in_queue.full():
+        try:
+            self.in_queue.put_nowait(task)
+        except asyncio.QueueFull:
             return False
-        await self.in_queue.put(task)
         return True
 
     async def get_handled_task(self) -> AquteTask[TData, TResult]:
@@ -405,14 +346,7 @@ class Foreman(Generic[TData, TResult]):
         try:
             if self._worker_run is not None:
                 self._worker_run.cancel()
-                caller = asyncio.current_task()
-                assert caller is not None
-                cancelling = caller.cancelling()
-                try:
-                    await self._worker_run
-                except asyncio.CancelledError:
-                    if caller.cancelling() > cancelling:
-                        raise
+                await _run.wait_for_cleanup(self._worker_run)
         finally:
             self.reset()
 
@@ -422,133 +356,79 @@ class Foreman(Generic[TData, TResult]):
         input_task_queue_size: int | None = None,
         output_task_queue_size: int | None = None,
     ) -> None:
-        """
-        Resets the Foreman state.
+        """Recreate the queues after the previous run has stopped.
 
-        Via re-initializing worker input and output queues,
-        re-creating the worker instances, and clearing
-        the worker supervisor. Call only after workers have stopped.
-        Capacity overrides apply to this reset only; later resets use the
-        constructor capacities.
+        Capacity overrides apply only to the next run.
         """
         logger.debug("Resetting workers")
-        input_size = (
+        if isinstance(self.in_queue, _retry.RetryQueue):
+            self.in_queue.close()
+        self._prepare_run(
             self._input_task_queue_size
             if input_task_queue_size is None
-            else input_task_queue_size
+            else input_task_queue_size,
+            self._output_task_queue_size
+            if output_task_queue_size is None
+            else output_task_queue_size,
         )
-        if self._retry_buffer is not None:
-            self._retry_buffer.close()
+
+    def _prepare_run(self, input_size: int, output_size: int) -> None:
+        self._state = _run.State(requeue=self._retry_requeue)
+        self._worker_run: asyncio.Task[None] | None = None
+        self._closing = asyncio.Event()
+        self._results_changed = asyncio.Event()
+        self.in_queue: _InputQueue[TData, TResult]
         if self._retry_requeue:
-            self._retry_buffer = _RetryBuffer(
+            self.in_queue = _retry.RetryQueue(
                 input_size, self._workers_count, self._use_priority_queue
             )
-        self.in_queue = self._create_task_queue(size=input_size)
-        self.out_queue = asyncio.Queue(
-            maxsize=(
-                self._output_task_queue_size
-                if output_task_queue_size is None
-                else output_task_queue_size
-            )
+        elif self._use_priority_queue:
+            self.in_queue = asyncio.PriorityQueue(input_size)
+        else:
+            self.in_queue = asyncio.Queue(input_size)
+        self.out_queue: AquteTaskQueueType[TData, TResult] = asyncio.Queue(output_size)
+
+    async def _run_worker(self, name: str) -> None:
+        worker = Worker(
+            name=name,
+            handle_coro=self._handle_coro,
+            input_q=self.in_queue,
+            output_q=self.out_queue,
+            rate_limiter=self._rate_limiter,
+            task_timeout_seconds=self._task_timeout_seconds,
+            retry_filter=self._retry_filter,
+            retry_delay=self._retry_delay,
+            _counters=self._counters,
+            _results_changed=self._results_changed,
+            _state=self._state,
         )
-        self._results_changed = asyncio.Event()
-        self._workers = [
-            Worker(
-                name=f"worker_{i}",
-                handle_coro=self._handle_coro,
-                input_q=self.in_queue,
-                output_q=self.out_queue,
-                rate_limiter=self._rate_limiter,
-                task_timeout_seconds=self._task_timeout_seconds,
-                retry_filter=self._retry_filter,
-                retry_delay=self._retry_delay,
-                _counters=self._counters,
-                _results_changed=self._results_changed,
-                _retry_buffer=self._retry_buffer,
-            )
-            for i in range(self._workers_count)
-        ]
-        self._worker_run = None
-        self._closing = asyncio.Event()
-        self._dispatch_closed = False
-        self._result_waiter: tuple[asyncio.Task[Any], int] | None = None
-
-    async def _wait_for_result_change(self, changed: asyncio.Event) -> None:
-        if not self._retry_requeue:
-            await changed.wait()
-            return
-        # Each anext() can run in a different task with prior cancellations.
-        caller = asyncio.current_task()
-        assert caller is not None
-        self._result_waiter = caller, caller.cancelling()
         try:
-            await changed.wait()
-        finally:
-            self._result_waiter = None
+            await worker.run()
+        except _run.DispatchStoppedError:
+            return
+        except BaseException:
+            # Publish before TaskGroup cancels sibling workers.
+            self._state.shutdown_requested = True
+            raise
 
-    def _stop_dispatch(self) -> None:
-        self._dispatch_closed = True
-
-    async def _run_workers(self, owner: asyncio.Task[None] | None) -> None:
-        shutdown_requested = asyncio.Event()
-        supervisor = asyncio.current_task()
-        assert supervisor is not None
-
-        def shutdown_started() -> bool:
-            # The owner can be cancelled before TaskGroup can cancel the workers.
-            return (
-                shutdown_requested.is_set()
-                or supervisor.cancelling() > 0
-                or (owner is not None and owner.cancelling() > 0)
-            )
-
-        def dispatch_stopped() -> bool:
-            # A worker can resume before the cancelled helper enters cleanup.
-            waiter = self._result_waiter
-            return (
-                self._dispatch_closed
-                or shutdown_started()
-                or (waiter is not None and waiter[0].cancelling() > waiter[1])
-            )
-
-        for worker in self._workers:
-            worker._shutdown_requested = shutdown_requested
-            if self._retry_buffer is not None:
-                worker._shutdown_started = shutdown_started
-                worker._dispatch_stopped = dispatch_stopped
-
-        async def run_worker(worker: Worker[TData, TResult]) -> None:
-            try:
-                await worker.run()
-            except _DispatchStoppedError:
-                return
-            except BaseException:
-                # Publish before TaskGroup cancels sibling workers.
-                shutdown_requested.set()
-                raise
-
+    async def _run_workers(self) -> None:
+        self._state.supervisor = asyncio.current_task()
         async with asyncio.TaskGroup() as group:
-            jobs = [
-                group.create_task(run_worker(w), name=w.name) for w in self._workers
-            ]
-            if self._retry_buffer is not None:
-                jobs.append(group.create_task(self._retry_buffer.run_deadlines()))
+            jobs = []
+            for index in range(self._workers_count):
+                name = f"worker_{index}"
+                jobs.append(group.create_task(self._run_worker(name), name=name))
+            if isinstance(self.in_queue, _retry.RetryQueue):
+                jobs.append(
+                    group.create_task(
+                        self.in_queue.run_deadlines(), name="aqute-retries"
+                    )
+                )
             try:
                 await self._closing.wait()
-                await self._input_queue.join()
+                await self.in_queue.join()
             finally:
                 # Mark owner cancellation before workers begin handler cleanup.
-                shutdown_requested.set()
+                self._state.shutdown_requested = True
             for job in jobs:
                 job.cancel()
-
-    @property
-    def _input_queue(
-        self,
-    ) -> AquteTaskQueueType[TData, TResult] | _RetryBuffer[TData, TResult]:
-        return self._retry_buffer if self._retry_buffer is not None else self.in_queue
-
-    def _create_task_queue(self, size: int = 0) -> AquteTaskQueueType[TData, TResult]:
-        if self._use_priority_queue:
-            return asyncio.PriorityQueue(maxsize=size)
-        return asyncio.Queue(maxsize=size)

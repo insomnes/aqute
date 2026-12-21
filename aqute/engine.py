@@ -18,6 +18,7 @@ from typing import (
     Self,
 )
 
+from aqute import _retry, _run
 from aqute.errors import AquteError, AquteTooManyTasksFailedError
 from aqute.ratelimiter import RateLimiter
 from aqute.task import AquteCounters, AquteTask, AquteTaskQueueType, TData, TResult
@@ -114,29 +115,24 @@ class Aqute(Generic[TData, TResult]):
 
         self._task_tries_count = max(retry_count, 0) + 1
 
-        self._rate_limiter = rate_limiter
-
-        self._handle_coro = handle_coro
-        self._workers_count = workers_count
-        self._use_priority_queue = use_priority_queue
-        self._task_timeout_seconds = task_timeout_seconds
-
         self._failed_tasks = 0
         self._total_failed_limit = total_failed_tasks_limit
 
         self._foreman = Foreman(
-            handle_coro=self._handle_coro,
-            workers_count=self._workers_count,
-            rate_limiter=self._rate_limiter,
+            handle_coro=handle_coro,
+            workers_count=workers_count,
+            rate_limiter=rate_limiter,
             input_task_queue_size=(
                 workers_count
                 if input_task_queue_size is None
                 else max(input_task_queue_size, 0)
             ),
-            use_priority_queue=self._use_priority_queue,
-            task_timeout_seconds=self._task_timeout_seconds,
+            use_priority_queue=use_priority_queue,
+            task_timeout_seconds=task_timeout_seconds,
             output_task_queue_size=self.result_queue.maxsize,
-            retry_filter=self._should_retry_task,
+            retry_filter=_retry.ErrorFilter(
+                include=specific_errors_to_retry, exclude=errors_to_not_retry
+            ),
             retry_delay=retry_delay,
             _retry_requeue=retry_mode == "requeue",
         )
@@ -148,9 +144,6 @@ class Aqute(Generic[TData, TResult]):
         self._all_tasks_added = False
         self._load_changed = asyncio.Event()
         self._results_changed = asyncio.Event()
-
-        self._specific_errors_to_retry = specific_errors_to_retry
-        self._errors_to_not_retry = errors_to_not_retry
 
         self._start_timeout_seconds = start_timeout_seconds
 
@@ -173,7 +166,7 @@ class Aqute(Generic[TData, TResult]):
         """
         counts = self._foreman._counters
         return AquteCounters(
-            pending=self._foreman._input_queue.qsize(),
+            pending=self._foreman.in_queue.qsize(),
             running=counts.running,
             succeeded=counts.succeeded,
             failed=counts.failed,
@@ -195,9 +188,11 @@ class Aqute(Generic[TData, TResult]):
         logger.debug("Starting aqute")
         if self.aiotask_of_run_load is None:
             self._results_changed = asyncio.Event()
+            state = self._foreman._state
             self.aiotask_of_run_load = asyncio.create_task(
                 self._run_load(), name="aqute-load"
             )
+            state.load = self.aiotask_of_run_load
             changed = self._results_changed
             self.aiotask_of_run_load.add_done_callback(lambda _: changed.set())
 
@@ -298,51 +293,42 @@ class Aqute(Generic[TData, TResult]):
             _priority=task_priority,
         )
         load = self.aiotask_of_run_load
-        if load is not None and (load.done() or load.cancelling()):
+        if load is not None:
             if load.cancelled() or load.cancelling():
                 raise AquteError("Load was cancelled; call stop first")
-            await load
-            raise AquteError("Cannot add a task after load completion; call stop first")
-        queue = self._foreman._input_queue
-        if load is None and queue.full():
+            if load.done():
+                load.result()
+                raise AquteError(
+                    "Cannot add a task after load completion; call stop first"
+                )
+        admitted = self._foreman._try_add_task(task)
+        if not admitted and load is None:
             raise AquteError(
                 "Input queue is full before start(); call start() first "
                 "or set input_task_queue_size=0 for unlimited pre-submission"
             )
         # Reserve before admission can suspend; admitted-task accounting stays separate.
         self._next_task_id += 1
-        if (load is None or not queue.full()) and await self._foreman._try_add_task(
-            task
-        ):
-            self._added_tasks_count += 1
-            self._load_changed.set()
+        if admitted:
+            self._record_admission()
         else:
             assert load is not None
+            queue = self._foreman.in_queue
 
             async def admit() -> None:
                 # Count the item before cancellation can resume its caller.
-                # The load task below already supervises worker failure.
                 await queue.put(task)
-                self._added_tasks_count += 1
-                self._load_changed.set()
+                self._record_admission()
 
-            admission = asyncio.create_task(admit())
-            try:
-                await asyncio.wait(
-                    (admission, load), return_when=asyncio.FIRST_COMPLETED
-                )
-                if load.done():
-                    if load.cancelled():
-                        raise AquteError("Load was cancelled; call stop first")
-                    await load
-                    raise AquteError("Load finished before the task could be added")
-                await admission
-            finally:
-                admission.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await admission
+            if not await _run.admit_while_running(admit(), load):
+                await self._wait_for_load(load)
+                raise AquteError("Load finished before the task could be added")
 
         return task_id
+
+    def _record_admission(self) -> None:
+        self._added_tasks_count += 1
+        self._load_changed.set()
 
     def finish_submitting(self) -> None:
         """Signal that producers have finished submitting input.
@@ -423,7 +409,7 @@ class Aqute(Generic[TData, TResult]):
             self._iter_results(tasks_data, submission_batch_size=submission_batch_size)
         )
 
-    async def _iter_results(  # noqa: C901 - keep load cancellation checks local
+    async def _iter_results(
         self,
         tasks_data: Iterable[TData] | AsyncIterable[TData],
         *,
@@ -431,62 +417,37 @@ class Aqute(Generic[TData, TResult]):
     ) -> AsyncGenerator[AquteTask[TData, TResult]]:
         if not isinstance(submission_batch_size, int) or submission_batch_size < 1:
             raise ValueError("submission_batch_size must be a positive integer")
-        with self._helper_queues():
-            async with self:
-                load = self.start()
-                producer_stopping = False
-
-                def producer_failed() -> None:
-                    nonlocal producer_stopping
-                    if self._foreman._retry_requeue and not producer_stopping:
-                        # The consumer may be suspended at yield indefinitely.
-                        producer_stopping = True
-                        if not load.done() and not load.cancelling():
-                            load.cancel()
-
-                producer = asyncio.create_task(
-                    self._produce_tasks(
-                        tasks_data, submission_batch_size, producer_failed
-                    ),
-                    name="aqute-producer",
-                )
-                changed = self._results_changed
-                producer.add_done_callback(lambda _: changed.set())
-                exposed = 0
-                try:
-                    while not producer.done() or exposed < self._added_tasks_count:
-                        if producer.done() or producer_stopping:
-                            await producer
-                        if not self.result_queue.empty():
-                            exposed += 1
-                            yield self.result_queue.get_nowait()
-                            continue
-                        if load.done():
-                            if load.cancelled():
-                                raise AquteError("Load was cancelled; call stop first")
-                            await load
-                        changed.clear()
-                        await self._foreman._wait_for_result_change(changed)
-                    await producer
-                    await self._wait_for_load(load)
-                finally:
-                    # Source cleanup can resume a worker before the load stops.
-                    self._foreman._stop_dispatch()
-                    # Let a failing producer finish closing its source.
-                    if not producer_stopping:
-                        producer_stopping = True
-                        producer.cancel()
-                    caller = asyncio.current_task()
-                    assert caller is not None
-                    cancelling = caller.cancelling()
-                    try:
+        self._check_helper_queues()
+        async with self:
+            load = self.aiotask_of_run_load
+            assert load is not None
+            state = self._foreman._state
+            producer = asyncio.create_task(
+                self._produce_tasks(
+                    tasks_data, submission_batch_size, state.producer_failed
+                ),
+                name="aqute-producer",
+            )
+            changed = self._results_changed
+            producer.add_done_callback(lambda _: changed.set())
+            exposed = 0
+            try:
+                while not producer.done() or exposed < self._added_tasks_count:
+                    if producer.done() or state.producer_stopping:
                         await producer
-                    except asyncio.CancelledError:
-                        if caller.cancelling() > cancelling:
-                            raise
+                    if not self.result_queue.empty():
+                        exposed += 1
+                        yield self.result_queue.get_nowait()
+                        continue
+                    if load.done():
+                        await self._wait_for_load(load)
+                    await state.wait_for_result_change(changed)
+                await producer
+                await self._wait_for_load(load)
+            finally:
+                await state.stop_producer(producer)
 
-    @contextlib.contextmanager
-    def _helper_queues(self) -> Generator[None]:
+    def _check_helper_queues(self) -> None:
         if self.aiotask_of_run_load is not None or self._added_tasks_count:
             raise AquteError(
                 "Use a fresh engine, or complete and stop the existing run "
@@ -497,7 +458,6 @@ class Aqute(Generic[TData, TResult]):
                 "Drain retained results or use a fresh engine "
                 "before starting a helper run"
             )
-        yield
 
     async def _produce_tasks(
         self,
@@ -506,25 +466,26 @@ class Aqute(Generic[TData, TResult]):
         on_failure: Callable[[], None],
     ) -> None:
         remaining = submission_batch_size
+
+        async def submit(data: TData) -> None:
+            nonlocal remaining
+            await self.add_task(data)
+            remaining -= 1
+            if remaining == 0:
+                remaining = submission_batch_size
+                await asyncio.sleep(0)
+
         async_source = None
         source = None
         try:
             if isinstance(tasks_data, AsyncIterable):
                 async_source = aiter(tasks_data)
                 async for data in async_source:
-                    await self.add_task(data)
-                    remaining -= 1
-                    if remaining == 0:
-                        remaining = submission_batch_size
-                        await asyncio.sleep(0)
+                    await submit(data)
             else:
                 source = iter(tasks_data)
                 for data in source:
-                    await self.add_task(data)
-                    remaining -= 1
-                    if remaining == 0:
-                        remaining = submission_batch_size
-                        await asyncio.sleep(0)
+                    await submit(data)
         except BaseException:
             # Close dispatch before aclose() can suspend.
             on_failure()
@@ -653,19 +614,12 @@ class Aqute(Generic[TData, TResult]):
                 cancellation cleanup failed, including after caller cancellation.
         """
         try:
-            if self.aiotask_of_run_load is not None:
-                load = self.aiotask_of_run_load
+            load = self.aiotask_of_run_load
+            if load is not None:
                 # A failed requeue producer can already be cancelling this run.
                 if not self._foreman._retry_requeue or not load.cancelling():
                     load.cancel()
-                caller = asyncio.current_task()
-                assert caller is not None
-                cancelling = caller.cancelling()
-                try:
-                    await load
-                except asyncio.CancelledError:
-                    if caller.cancelling() > cancelling:
-                        raise
+                await _run.wait_for_cleanup(load)
         finally:
             try:
                 await self._foreman.stop()
@@ -680,7 +634,7 @@ class Aqute(Generic[TData, TResult]):
                 self._foreman._counters.reset()
 
     async def _run_load(self) -> None:
-        self._foreman.start(_owner=asyncio.current_task())
+        self._foreman.start()
         try:
             await self._wait_till_can_start()
             while self._should_proceed():
@@ -690,10 +644,10 @@ class Aqute(Generic[TData, TResult]):
                     continue
                 handled_task = await self._foreman.get_handled_task()
                 await self._process_handled_task(handled_task)
-
-            await self._foreman.finalize()
-        finally:
+        except BaseException:
             await self._foreman.stop()
+            raise
+        await self._foreman.finalize()
 
     def _should_proceed(self) -> bool:
         if not self._all_tasks_added:
@@ -749,19 +703,6 @@ class Aqute(Generic[TData, TResult]):
         raise AquteTooManyTasksFailedError(
             f"Total failed tasks limit reached: {self._total_failed_limit}"
         )
-
-    def _should_retry_task(self, task: AquteTask[TData, TResult]) -> bool:
-        if self._errors_to_not_retry and isinstance(
-            task.error, self._errors_to_not_retry
-        ):
-            return False
-
-        if self._specific_errors_to_retry is not None and not isinstance(
-            task.error, self._specific_errors_to_retry
-        ):
-            return False
-
-        return task._remaining_tries > 0
 
     async def _put_task_to_result(self, task: AquteTask[TData, TResult]) -> None:
         self._finished_tasks_count += 1
