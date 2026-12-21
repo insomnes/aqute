@@ -166,7 +166,10 @@ async def test_iterator_yields_in_completion_order(batch_size):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("manual", "batch_size"), [(True, 1), (False, 1), (False, 32)])
-async def test_slow_consumption_bounds_production_and_handlers(manual, batch_size):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_slow_consumption_bounds_production_and_handlers(
+    manual, batch_size, retry_mode
+):
     # I + 2R + W + 3 includes a producer item and the currently yielded result.
     bound = 1 + 2 * 1 + 2 + 3
     produced = 0
@@ -190,7 +193,13 @@ async def test_slow_consumption_bounds_production_and_handlers(manual, batch_siz
         handled += 1
         return value
 
-    engine = Aqute(handler, 2, input_task_queue_size=1, result_queue=asyncio.Queue(1))
+    engine = Aqute(
+        handler,
+        2,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+        retry_mode=retry_mode,
+    )
     async with asyncio.timeout(2):
         if manual:
             async with engine:
@@ -236,13 +245,19 @@ async def test_slow_consumption_bounds_production_and_handlers(manual, batch_siz
 @pytest.mark.asyncio
 @pytest.mark.parametrize("priority", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 32])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_retries_complete_with_slow_consumption_and_bounded_queues(
-    priority, batch_size
+    priority, batch_size, retry_mode
 ):
     attempts = Counter()
+    active = set()
 
     async def handler(value: int) -> int:
+        assert value not in active
+        active.add(value)
         attempts[value] += 1
+        await asyncio.sleep(0)
+        active.remove(value)
         if attempts[value] < 3:
             raise ValueError("retry")
         return value
@@ -251,6 +266,7 @@ async def test_retries_complete_with_slow_consumption_and_bounded_queues(
         handler,
         2,
         retry_count=2,
+        retry_mode=retry_mode,
         input_task_queue_size=1,
         result_queue=asyncio.Queue(1),
         use_priority_queue=priority,
@@ -268,6 +284,7 @@ async def test_retries_complete_with_slow_consumption_and_bounded_queues(
         result.result for result in sorted(results, key=lambda task: task.data)
     ] == list(range(20))
     assert attempts == Counter({value: 3 for value in range(20)})
+    assert not active
 
 
 @pytest.mark.asyncio

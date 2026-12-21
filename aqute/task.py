@@ -17,10 +17,10 @@ class AquteCounters(NamedTuple):
     """
 
     pending: int
-    """Admitted tasks awaiting a worker; excludes submissions waiting for capacity."""
+    """Admitted tasks awaiting a worker, including delayed retries in requeue mode."""
 
     running: int
-    """Occupied workers, including limiter, retry-delay, and publication waits."""
+    """Workers occupied by attempts, limiter waits, inline delays, or publication."""
 
     succeeded: int
     """Terminal successful handler outcomes, including those awaiting publication."""

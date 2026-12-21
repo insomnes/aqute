@@ -85,7 +85,10 @@ class QuotaLimiter:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial_quota", [0, 1])
-async def test_falsey_limiter_enforces_quota_on_every_attempt(initial_quota: int):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_falsey_limiter_enforces_quota_on_every_attempt(
+    initial_quota: int, retry_mode
+):
     limiter = QuotaLimiter(initial_quota)
     calls = []
 
@@ -93,7 +96,9 @@ async def test_falsey_limiter_enforces_quota_on_every_attempt(initial_quota: int
         calls.append(item)
         raise ValueError("retryable")
 
-    aqute = Aqute(handler, 1, rate_limiter=limiter, retry_count=1)
+    aqute = Aqute(
+        handler, 1, rate_limiter=limiter, retry_count=1, retry_mode=retry_mode
+    )
 
     async with asyncio.timeout(2):
         with pytest.raises(ExceptionGroup) as caught:

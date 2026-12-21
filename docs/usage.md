@@ -113,6 +113,13 @@ retains at most `I + 2*R + W + 3` input/result items, including pending admissio
 the collector-held result, and the currently yielded item. The default helper
 bound is `4*W + 3` items. The internal worker-result queue uses capacity `R` too.
 
+With `retry_mode="requeue"`, Aqute admits a new task when fewer than `I` tasks
+are ready and fewer than `W + I` tasks are ready, delayed, or assigned to a
+worker. Each admitted task holds one slot through all attempts until its terminal
+result enters the internal result queue. Due retries can use their existing slots
+even when the ready queue has reached `I`. When `I` is unlimited, both admission
+limits are disabled. The same overall buffering bound applies for finite queues.
+
 This is an item-count bound, not a byte limit. It excludes items retained by the
 source or caller and the growing list returned by `process_all()`. A queue size of
 zero is unlimited. Multiple independent producer calls can each hold an item
@@ -127,7 +134,8 @@ migration from the older unlimited defaults.
 
 `workers_count` limits occupied workers; it does not specify requests per second.
 Set `rate_limiter` to control attempt admission. Every retry acquires it again.
-A waiting attempt occupies its worker, including rate-limit and retry-delay waits.
+An attempt occupies its worker while it waits for rate-limit permission.
+Retry delays occupy a worker in the default `"inline"` mode.
 CPU-heavy or blocking handlers block the event loop. For synchronous I/O, see
 [thread offloading and its limits](reference.md#synchronous-io-handlers).
 
@@ -136,14 +144,16 @@ seconds, with one initial grant available immediately. To pause all workers afte
 throttling, wrap a limiter in `PausableRateLimiter` and call `pause_for()` inside
 the handler before raising a retryable error. Pauses delay admission, leave
 already admitted requests running, and can cause delayed grants to resume together.
+With `"requeue"`, a retry delay and a shared pause can overlap. Once the retry
+becomes ready, a worker must still acquire permission before calling the handler.
+The pause and the limiter's other state persist when the engine is reused.
 See [rate limiters](reference.md#rate-limiters) for imports, periods, bursts,
 shared pauses, and custom limiters.
 
 With `use_priority_queue=True`, lower `task_priority` values run first among
-pending tasks already in the input queue. Priority does not order callers still
-waiting for admission or preempt occupied workers. A worker retains its task
-through retries. Increasing input capacity lets more tasks compete by priority
-but retains more inputs.
+ready tasks. Priority does not order callers still waiting for admission or
+preempt occupied workers. Increasing input capacity lets more tasks compete by
+priority and retains more inputs.
 
 ## Errors, retries, and timeouts
 
@@ -159,11 +169,39 @@ The failed-attempt number is 1-based. The callback runs only when another attemp
 is permitted. The default delay is zero. The [retry example](retry_progress.md)
 contains a capped exponential-backoff callback with jitter.
 
-A delay occupies its worker but is outside the handler timeout. Other workers can
-continue. Cancellation interrupts the delay. Invalid delays raise `ValueError`
-inside the worker `ExceptionGroup`. Callback errors and limiter failures also stop
-the worker group and propagate; they are not handler error values. A retry can
-repeat a side effect, so applications must decide whether retrying is safe.
+The default `retry_mode="inline"` keeps the task with its worker throughout
+the delay. With `retry_mode="requeue"`, the worker can process other work during
+the delay. When the delay expires, the same task joins the tail of ready work at
+its priority. A zero delay makes it ready immediately. Without priority, ready
+tasks run in queue order. Any free worker can take a retry. A per-worker limiter
+uses the assigned worker's bucket on that attempt.
+
+Set the mode on `Aqute` for batch, streaming, or manual processing. For example,
+this engine retries each failed `fetch` call once and shares a rate limit across
+all four workers:
+
+```python
+from aqute import Aqute
+from aqute.ratelimiter import TokenBucketRateLimiter
+
+engine = Aqute(
+    fetch,
+    workers_count=4,
+    retry_count=1,
+    retry_delay=lambda attempt, error: 0.25,
+    retry_mode="requeue",
+    rate_limiter=TokenBucketRateLimiter(max_rate=10),
+)
+```
+
+Delayed and ready requeues count as `pending`. An assigned attempt waiting for
+the limiter counts as `running`. The `retries` counter increases when the
+retried handler starts. `finish()` waits for delayed work. `stop()` and run
+cancellation discard it.
+
+Invalid delays raise `ValueError` inside the worker `ExceptionGroup`. Callback
+errors and limiter failures also stop the worker group and propagate. A retry
+can repeat a side effect, so applications must decide whether retrying is safe.
 
 **Since 0.10.2:** If an awaited operation propagates `asyncio.CancelledError`
 without a cancellation request on the worker, the run fails with an

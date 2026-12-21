@@ -1,0 +1,358 @@
+import asyncio
+from collections import Counter
+from time import monotonic
+from typing import Literal, cast
+
+import pytest
+
+from aqute import Aqute, AquteError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [(None, "AAB"), ("inline", "AAB"), ("requeue", "ABA")],
+)
+async def test_retry_order_and_minimum_delay(mode, expected):
+    first_started = asyncio.Event()
+    fail_first = asyncio.Event()
+    calls = []
+    delay_selected_at = 0.0
+    delay_seconds = 0.03
+
+    async def handler(value: str) -> str:
+        calls.append((value, monotonic()))
+        if len(calls) == 1:
+            first_started.set()
+            await fail_first.wait()
+            raise ValueError("retry")
+        return value
+
+    def delay(attempt: int, error: Exception) -> float:
+        nonlocal delay_selected_at
+        assert attempt == 1 and isinstance(error, ValueError)
+        delay_selected_at = monotonic()
+        return delay_seconds
+
+    options = {} if mode is None else {"retry_mode": mode}
+    engine = Aqute(handler, 1, retry_count=1, retry_delay=delay, **options)
+    async with asyncio.timeout(2), engine, asyncio.TaskGroup() as group:
+        await engine.add_task("A")
+        await first_started.wait()
+        await engine.add_task("B")
+        fail_first.set()
+        finishing = group.create_task(engine.finish())
+        results = [await engine.get_result() for _ in range(2)]
+        await finishing
+        assert engine.counters.succeeded == 2
+        assert engine.counters.failed == 0
+        assert engine.counters.retries == 1
+        assert engine.counters.pending == engine.counters.running == 0
+
+    assert "".join(value for value, _ in calls) == expected
+    assert [result.unwrap() for result in results] == list(expected[1:])
+    retry_started_at = next(start for value, start in reversed(calls) if value == "A")
+    assert retry_started_at - delay_selected_at >= delay_seconds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("use_priority", "expected"),
+    [(False, "ABCDEA"), (True, "ACBDAE")],
+)
+async def test_zero_delay_rejoins_tail_of_its_priority(use_priority, expected):
+    calls = []
+
+    async def handler(value: str) -> str:
+        calls.append(value)
+        if len(calls) == 1:
+            raise ValueError("retry")
+        return value
+
+    # Gate A so that its first attempt starts before more important work arrives.
+    first_started = asyncio.Event()
+    fail_first = asyncio.Event()
+
+    async def gated_handler(value: str) -> str:
+        if not calls:
+            first_started.set()
+            await fail_first.wait()
+        return await handler(value)
+
+    engine = Aqute(
+        gated_handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        input_task_queue_size=0,
+        result_queue=asyncio.Queue(0),
+        use_priority_queue=use_priority,
+    )
+    async with asyncio.timeout(2), engine:
+        await engine.add_task("A", task_priority=1)
+        await first_started.wait()
+        for value, priority in [("B", 1), ("C", 0), ("D", 1), ("E", 2)]:
+            await engine.add_task(value, task_priority=priority)
+        fail_first.set()
+        await engine.finish()
+        assert [result.unwrap() for result in engine.drain_results()] == list(
+            expected[1:]
+        )
+
+    assert calls == list(expected)
+
+
+@pytest.mark.asyncio
+async def test_due_retry_follows_ready_work_and_precedes_new_admission():
+    holding_worker = asyncio.Event()
+    release_worker = asyncio.Event()
+    calls = []
+    delay_seconds = 0.02
+
+    async def handler(value: str) -> str:
+        calls.append(value)
+        if calls == ["A"]:
+            raise ValueError("retry")
+        if value == "B":
+            holding_worker.set()
+            await release_worker.wait()
+        return value
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=lambda _attempt, _error: delay_seconds,
+        input_task_queue_size=4,
+        result_queue=asyncio.Queue(0),
+    )
+    # Prequeue A, B and C before the run can suspend in B.
+    for value in "ABC":
+        await engine.add_task(value)
+    async with asyncio.timeout(2), engine:
+        await holding_worker.wait()
+        # B started after the retry deadline was set. Let that deadline pass.
+        await asyncio.sleep(delay_seconds)
+        await engine.add_task("D")
+        release_worker.set()
+        await engine.finish()
+        assert [result.unwrap() for result in engine.drain_results()] == list("BCAD")
+
+    assert calls == list("ABCAD")
+
+
+@pytest.mark.asyncio
+async def test_saturated_delay_keeps_one_admission_slot_with_input_capacity_one():
+    workers = 64
+    first_wave = asyncio.Barrier(workers)
+    all_delayed = asyncio.Event()
+    late_started = asyncio.Event()
+    release_late = asyncio.Event()
+    extra_submitting = asyncio.Event()
+    attempts = Counter()
+    scheduled = 0
+
+    async def handler(value: int) -> int:
+        attempts[value] += 1
+        if value < workers:
+            await first_wave.wait()
+            raise ValueError("retry")
+        if value == workers:
+            late_started.set()
+            await release_late.wait()
+        return value
+
+    def delay(_attempt: int, _error: Exception) -> float:
+        nonlocal scheduled
+        scheduled += 1
+        if scheduled == workers:
+            all_delayed.set()
+        return 60
+
+    engine = Aqute(
+        handler,
+        workers,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=delay,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+    )
+
+    async def submit_extra() -> str:
+        extra_submitting.set()
+        return await engine.add_task(workers + 1)
+
+    async with asyncio.timeout(3), engine, asyncio.TaskGroup() as group:
+        for value in range(workers):
+            await engine.add_task(value)
+        await all_delayed.wait()
+        assert engine.counters.pending == workers
+        assert engine.counters.running == engine.counters.retries == 0
+
+        await engine.add_task(workers)
+        await late_started.wait()
+        extra = group.create_task(submit_extra())
+        await extra_submitting.wait()
+        assert not extra.done()
+        assert engine.counters.pending == workers and engine.counters.running == 1
+        release_late.set()
+        assert (await engine.get_result()).unwrap() == workers
+        await extra
+        assert (await engine.get_result()).unwrap() == workers + 1
+        assert engine.counters.pending == workers
+        assert attempts == Counter({value: 1 for value in range(workers + 2)})
+
+    assert engine.counters.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_releases_blocked_admission_and_discards_delayed_retries():
+    delayed = asyncio.Event()
+    calls = []
+    scheduled = 0
+
+    async def handler(value: int) -> int:
+        calls.append(value)
+        if value < 2:
+            raise ValueError("retry")
+        return value
+
+    def delay(_attempt: int, _error: Exception) -> float:
+        nonlocal scheduled
+        scheduled += 1
+        if scheduled == 2:
+            delayed.set()
+        return 60
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=delay,
+        input_task_queue_size=1,
+    )
+
+    async def submit_while_full() -> None:
+        with pytest.raises(AquteError):
+            await engine.add_task(2)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        engine.start()
+        try:
+            await engine.add_task(0)
+            await engine.add_task(1)
+            await delayed.wait()
+            assert engine.counters.pending == 2
+            blocked = group.create_task(submit_while_full())
+            await asyncio.sleep(0)  # Let the producer reach the admission wait.
+            assert not blocked.done()
+        finally:
+            await engine.stop()
+        await blocked
+        assert engine.counters == (0, 0, 0, 0, 0)
+        assert not engine.drain_results()
+        (result,) = await engine.process_all([3])
+
+    assert result.unwrap() == 3
+    assert calls == [0, 1, 3]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_producer_keeps_task_accepted_across_retry_deadline(
+    monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    loop_time = loop.time
+    advance_after = 0
+    offset = 0.0
+    delay_selected = asyncio.Event()
+    calls = []
+    producer: asyncio.Task[None]
+
+    def time_with_deadline():
+        nonlocal advance_after, offset
+        if advance_after:
+            advance_after -= 1
+            if advance_after == 0:
+                offset = 2.0
+        return loop_time() + offset
+
+    async def handler(value: str) -> str:
+        calls.append(value)
+        if calls == ["A"]:
+            raise ValueError("retry")
+        if value == "B":
+            # Cancel the submitting caller only after B has been admitted.
+            producer.cancel()
+        return value
+
+    def delay(_attempt: int, _error: Exception) -> float:
+        delay_selected.set()
+        return 1.0
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=delay,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(0),
+    )
+
+    async def submit_b() -> None:
+        nonlocal advance_after
+        # A becomes ready between checking space and attempting admission.
+        advance_after = 2
+        await engine.add_task("B")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(loop, "time", time_with_deadline)
+    async with asyncio.timeout(5), engine:
+        await engine.add_task("A")
+        await delay_selected.wait()
+        producer = asyncio.create_task(submit_b())
+        with pytest.raises(asyncio.CancelledError):
+            await producer
+        await engine.finish()
+        assert [result.unwrap() for result in engine.drain_results()] == ["A", "B"]
+
+    assert calls == ["A", "A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_process_all_preserves_input_order_after_requeue():
+    completed_attempts = []
+    b_completed = asyncio.Event()
+
+    async def handler(value: str) -> str:
+        if value == "A" and not b_completed.is_set():
+            raise ValueError("retry A after B")
+        if value == "B":
+            b_completed.set()
+        completed_attempts.append(value)
+        return value
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=lambda _attempt, _error: 0.02,
+    )
+    async with asyncio.timeout(2):
+        results = await engine.process_all(["A", "B"])
+
+    assert completed_attempts == ["B", "A"]
+    assert [result.unwrap() for result in results] == ["A", "B"]
+
+
+def test_rejects_unknown_retry_mode():
+    async def handler(value: int) -> int:
+        return value
+
+    with pytest.raises(ValueError, match="retry_mode"):
+        Aqute(handler, 1, retry_mode=cast(Literal["inline", "requeue"], "unknown"))

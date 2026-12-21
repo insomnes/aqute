@@ -14,6 +14,7 @@ from types import TracebackType
 from typing import (
     Any,
     Generic,
+    Literal,
     Self,
 )
 
@@ -43,6 +44,7 @@ class Aqute(Generic[TData, TResult]):
         result_queue: AquteTaskQueueType[TData, TResult] | None = None,
         retry_count: int = 0,
         retry_delay: Callable[[int, Exception], float] | None = None,
+        retry_mode: Literal["inline", "requeue"] = "inline",
         specific_errors_to_retry: tuple[type[Exception], ...]
         | type[Exception]
         | None = None,
@@ -59,8 +61,8 @@ class Aqute(Generic[TData, TResult]):
 
         Args:
             handle_coro: Async handler called with one input item per attempt.
-            workers_count: Maximum occupied workers, including limiter and retry
-                waits. Must be at least one.
+            workers_count: Maximum occupied workers, including limiter waits and
+                inline retry delays. Must be at least one.
             rate_limiter: Attempt admission limiter, acquired again for each retry.
                 `None` disables rate limiting.
             result_queue: Caller-owned queue for terminal task results. Its
@@ -71,7 +73,11 @@ class Aqute(Generic[TData, TResult]):
                 Negative values are treated as zero.
             retry_delay: Map the 1-based failed-attempt number and exception to
                 finite, nonnegative seconds. `None` means zero delay.
-                The delay occupies a worker but is outside the handler timeout.
+                The delay is outside the handler timeout in both modes.
+            retry_mode: `"inline"` keeps the worker during retry delays. `"requeue"`
+                releases it and adds the eligible retry after already ready work
+                of the same priority. Any free worker can take the retry and must
+                acquire its own permit before starting the handler.
             specific_errors_to_retry: Eligible handler exception types while
                 retry budget remains. `None` selects every caught handler error;
                 an empty tuple selects none.
@@ -80,10 +86,12 @@ class Aqute(Generic[TData, TResult]):
             start_timeout_seconds: Seconds to wait for the first input after
                 start. `None` disables the limit. Prequeued tasks do not wait,
                 even when the value is zero or negative.
-            input_task_queue_size: Maximum pending input items. `None` uses
-                `workers_count` for all runs. Positive values set a capacity;
-                zero or negative values mean unlimited. Start processing
-                before filling a bounded queue and consume results concurrently.
+            input_task_queue_size: Input capacity. `None` uses `workers_count`.
+                With finite capacity I, requeue admits new input only when there
+                are fewer than I ready tasks and fewer than I + workers_count
+                admitted tasks awaiting terminal publication to the result relay.
+                Nonpositive values mean unlimited. Start processing before filling
+                a bounded queue and consume results concurrently.
             use_priority_queue: Process admitted pending tasks by increasing
                 `task_priority`. Does not preempt occupied workers.
             task_timeout_seconds: Timeout in seconds per handler attempt,
@@ -96,8 +104,10 @@ class Aqute(Generic[TData, TResult]):
                 A nonpositive value stops on the first collected failure.
 
         Raises:
-            ValueError: If `workers_count` is less than one.
+            ValueError: If `workers_count` is less than one or `retry_mode` is invalid.
         """
+        if retry_mode not in ("inline", "requeue"):
+            raise ValueError("retry_mode must be 'inline' or 'requeue'")
         self.result_queue: AquteTaskQueueType[TData, TResult] = (
             asyncio.Queue(workers_count) if result_queue is None else result_queue
         )
@@ -128,6 +138,7 @@ class Aqute(Generic[TData, TResult]):
             output_task_queue_size=self.result_queue.maxsize,
             retry_filter=self._should_retry_task,
             retry_delay=retry_delay,
+            _retry_requeue=retry_mode == "requeue",
         )
 
         self._next_task_id = 0
@@ -149,12 +160,12 @@ class Aqute(Generic[TData, TResult]):
     def counters(self) -> AquteCounters:
         """Return an immutable snapshot for this run, reset after stop().
 
-        pending counts admitted tasks awaiting assignment, excluding blocked
-        submissions. running counts occupied workers, including rate-limit,
-        retry-delay, and result-publication waits. succeeded/failed count terminal
-        handler outcomes before publication. retries counts additional handler
-        invocations, excluding retries still waiting to start. Reading results
-        does not change counts; retained results are excluded from later runs.
+        pending counts admitted tasks awaiting assignment, including delayed and
+        ready requeues. It excludes blocked submissions. running counts occupied
+        workers, including limiter, inline retry-delay, and publication waits.
+        succeeded/failed count terminal handler outcomes before publication.
+        retries counts additional handler invocations that have started. Reading
+        results does not change counts; retained results are excluded from later runs.
 
         Returns:
             Current counts, with terminal outcomes possibly overlapping `running`
@@ -162,7 +173,7 @@ class Aqute(Generic[TData, TResult]):
         """
         counts = self._foreman._counters
         return AquteCounters(
-            pending=self._foreman.in_queue.qsize(),
+            pending=self._foreman._input_queue.qsize(),
             running=counts.running,
             succeeded=counts.succeeded,
             failed=counts.failed,
@@ -196,7 +207,8 @@ class Aqute(Generic[TData, TResult]):
         """Signal submission completion and wait for the current run.
 
         Stop producers before calling this method. Keep consuming finite result
-        queues while waiting. Call `stop()` afterward to reset the engine.
+        queues while waiting, including while delayed retries complete. Call
+        `stop()` afterward to reset the engine.
         Caller cancellation propagates after cooperative cleanup. Ordinary
         handler errors during cancellation cleanup raise `ExceptionGroup`.
 
@@ -286,23 +298,26 @@ class Aqute(Generic[TData, TResult]):
                 raise AquteError("Load was cancelled; call stop first")
             await load
             raise AquteError("Cannot add a task after load completion; call stop first")
-        if load is None and self._foreman.in_queue.full():
+        queue = self._foreman._input_queue
+        if load is None and queue.full():
             raise AquteError(
                 "Input queue is full before start(); call start() first "
                 "or set input_task_queue_size=0 for unlimited pre-submission"
             )
         # Reserve before admission can suspend; admitted-task accounting stays separate.
         self._next_task_id += 1
-        if load is None or not self._foreman.in_queue.full():
-            await self._foreman.add_task(task)
+        if (load is None or not queue.full()) and await self._foreman._try_add_task(
+            task
+        ):
             self._added_tasks_count += 1
             self._load_changed.set()
         else:
+            assert load is not None
 
             async def admit() -> None:
                 # Count the item before cancellation can resume its caller.
                 # The load task below already supervises worker failure.
-                await self._foreman.in_queue.put(task)
+                await queue.put(task)
                 self._added_tasks_count += 1
                 self._load_changed.set()
 
@@ -594,7 +609,8 @@ class Aqute(Generic[TData, TResult]):
         including with a caller-supplied queue. Handler completion and terminal
         counters do not guarantee publication; unpublished results may be lost.
         Handlers and rate limiters must cooperate with asyncio cancellation.
-        The instance can then be reused. Pending input is discarded.
+        The instance can then be reused. Pending input and delayed retries are
+        discarded. The supplied rate limiter retains its state.
         Caller cancellation propagates unless handler cleanup raises an ordinary
         error, which raises `ExceptionGroup` after cleanup. Cleanup errors are
         not retried or returned as task results. A failed run's error is raised
