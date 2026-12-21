@@ -106,7 +106,7 @@ class Worker(Generic[TData, TResult]):
     async def _handle_attempt(
         self, task: AquteTask[TData, TResult], *, is_retry: bool
     ) -> None:
-        if self.rate_limiter:
+        if self.rate_limiter is not None:
             await self.rate_limiter.acquire(name=self.name, task=task)
         timeout: asyncio.Timeout | None = None
         try:
