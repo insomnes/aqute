@@ -70,8 +70,9 @@ async def test_handler_timeout_exclusion_preserves_original_error(task_timeout):
         (TimeoutError, None, 1),
     ],
 )
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_aqute_deadline_respects_its_retry_filters(
-    retry_error, excluded_error, expected_calls
+    retry_error, excluded_error, expected_calls, retry_mode
 ):
     """A real handler deadline uses AquteTaskTimeoutError for retry decisions."""
     calls = 0
@@ -88,6 +89,7 @@ async def test_aqute_deadline_respects_its_retry_filters(
         1,
         task_timeout_seconds=0.01,
         retry_count=1,
+        retry_mode=retry_mode,
         specific_errors_to_retry=retry_error,
         errors_to_not_retry=excluded_error,
     )

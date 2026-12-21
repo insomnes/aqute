@@ -138,14 +138,17 @@ async def test_consumer_cancellation_propagates_after_cleanup(consumer, cancella
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start_timeout", [0, -1])
-async def test_prequeued_input_does_not_expire_startup(start_timeout):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_prequeued_input_does_not_expire_startup(start_timeout, retry_mode):
     """Prequeued input reaches the handler despite a nonpositive startup timeout."""
 
     async def handler(value: int) -> int:
         await asyncio.sleep(0)
         return value + 1
 
-    engine = Aqute(handler, 1, start_timeout_seconds=start_timeout)
+    engine = Aqute(
+        handler, 1, start_timeout_seconds=start_timeout, retry_mode=retry_mode
+    )
     await engine.add_task(1)
     try:
         async with asyncio.timeout(1):
@@ -157,13 +160,16 @@ async def test_prequeued_input_does_not_expire_startup(start_timeout):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start_timeout", [0, -1])
-async def test_empty_startup_still_expires(start_timeout):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_empty_startup_still_expires(start_timeout, retry_mode):
     """A nonpositive startup timeout fails when no input or completion is ready."""
 
     async def handler(value: int) -> int:
         return value
 
-    engine = Aqute(handler, 1, start_timeout_seconds=start_timeout)
+    engine = Aqute(
+        handler, 1, start_timeout_seconds=start_timeout, retry_mode=retry_mode
+    )
     load = engine.start()
     try:
         done, _ = await asyncio.wait((load,), timeout=1)
@@ -177,15 +183,19 @@ async def test_empty_startup_still_expires(start_timeout):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start_timeout", [0, -1])
-async def test_finished_empty_input_needs_no_startup_wait(start_timeout):
-    """Completing intentionally empty input succeeds with a nonpositive timeout."""
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_finished_empty_input_needs_no_startup_wait(start_timeout, retry_mode):
+    """Input marked complete before startup needs no first-item wait."""
 
     async def handler(value: int) -> int:
         return value
 
-    async with Aqute(handler, 1, start_timeout_seconds=start_timeout) as engine:
-        async with asyncio.timeout(1):
-            await engine.finish()
+    engine = Aqute(
+        handler, 1, start_timeout_seconds=start_timeout, retry_mode=retry_mode
+    )
+    engine.finish_submitting()
+    async with asyncio.timeout(1), engine:
+        await engine.finish()
         assert engine.drain_results() == []
 
 

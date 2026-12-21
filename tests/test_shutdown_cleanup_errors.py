@@ -14,8 +14,9 @@ def exception_leaves(error: BaseException) -> list[BaseException]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("task_timeout_seconds", [None, 3600])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_stop_surfaces_cleanup_failure_without_retry_or_queued_work(
-    task_timeout_seconds,
+    task_timeout_seconds, retry_mode
 ):
     """Stop exposes cleanup errors without starting pending input, then resets."""
     entered = asyncio.Event()
@@ -38,6 +39,7 @@ async def test_stop_surfaces_cleanup_failure_without_retry_or_queued_work(
         1,
         input_task_queue_size=1,
         retry_count=1,
+        retry_mode=retry_mode,
         specific_errors_to_retry=RuntimeError,
         task_timeout_seconds=task_timeout_seconds,
     )
@@ -111,8 +113,9 @@ async def test_handler_taskgroup_failure_remains_an_ordinary_task_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("task_timeout_seconds", [None, 3600])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_limiter_failure_surfaces_delayed_sibling_cleanup_error(
-    task_timeout_seconds,
+    task_timeout_seconds, retry_mode
 ):
     """Fatal limiter errors cancel siblings without capturing their cleanup errors."""
     entered = asyncio.Event()
@@ -145,6 +148,7 @@ async def test_limiter_failure_surfaces_delayed_sibling_cleanup_error(
         2,
         rate_limiter=FailingLimiter(),
         retry_count=1,
+        retry_mode=retry_mode,
         specific_errors_to_retry=RuntimeError,
         task_timeout_seconds=task_timeout_seconds,
     )

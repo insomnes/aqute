@@ -10,7 +10,8 @@ from aqute.ratelimiter import SlidingRateLimiter
 
 
 @pytest.mark.asyncio
-async def test_backoff_is_permitted_attempt_only_and_outside_timeout():
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_backoff_is_permitted_attempt_only_and_outside_timeout(retry_mode):
     calls = []
     selected = []
     failures = [ValueError("first"), ValueError("second")]
@@ -26,7 +27,12 @@ async def test_backoff_is_permitted_attempt_only_and_outside_timeout():
         return 0.03
 
     engine = Aqute(
-        handler, 1, retry_count=2, retry_delay=delay, task_timeout_seconds=0.005
+        handler,
+        1,
+        retry_count=2,
+        retry_delay=delay,
+        task_timeout_seconds=0.005,
+        retry_mode=retry_mode,
     )
     results = await engine.process_all([7])
     assert results[0].result == 7 and results[0].success
@@ -36,7 +42,10 @@ async def test_backoff_is_permitted_attempt_only_and_outside_timeout():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("excluded", [False, True])
-async def test_delay_is_not_called_for_exhausted_or_excluded_retries(excluded):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_delay_is_not_called_for_exhausted_or_excluded_retries(
+    excluded, retry_mode
+):
     calls = 0
     delays = []
 
@@ -54,6 +63,7 @@ async def test_delay_is_not_called_for_exhausted_or_excluded_retries(excluded):
         1,
         retry_count=1,
         retry_delay=delay,
+        retry_mode=retry_mode,
         errors_to_not_retry=ValueError if excluded else None,
     )
     result = (await engine.process_all([7]))[0]
@@ -64,7 +74,8 @@ async def test_delay_is_not_called_for_exhausted_or_excluded_retries(excluded):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seconds", [-1, float("nan"), float("inf"), -float("inf")])
-async def test_invalid_delay_propagates_as_worker_failure(seconds):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_invalid_delay_propagates_as_worker_failure(seconds, retry_mode):
     calls = []
 
     async def handler(value: int) -> int:
@@ -74,7 +85,7 @@ async def test_invalid_delay_propagates_as_worker_failure(seconds):
     def delay(_attempt: int, _error: Exception) -> float:
         return seconds
 
-    engine = Aqute(handler, 1, retry_count=1, retry_delay=delay)
+    engine = Aqute(handler, 1, retry_count=1, retry_delay=delay, retry_mode=retry_mode)
     with pytest.raises(ExceptionGroup) as caught:
         await engine.process_all([1])
     assert len(caught.value.exceptions) == 1
@@ -105,7 +116,8 @@ async def test_backoff_does_not_block_other_available_worker():
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_backoff_prevents_another_attempt():
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_cancel_during_backoff_prevents_another_attempt(retry_mode):
     delaying = asyncio.Event()
     calls = []
 
@@ -119,7 +131,7 @@ async def test_cancel_during_backoff_prevents_another_attempt():
         delaying.set()
         return 10
 
-    engine = Aqute(handler, 1, retry_count=2, retry_delay=delay)
+    engine = Aqute(handler, 1, retry_count=2, retry_delay=delay, retry_mode=retry_mode)
     operation = asyncio.create_task(engine.process_all([1]))
     async with asyncio.timeout(1):
         await delaying.wait()

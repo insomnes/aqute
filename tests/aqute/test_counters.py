@@ -80,7 +80,8 @@ async def test_terminal_counts_survive_result_consumption_and_reset_on_reuse():
 
 
 @pytest.mark.asyncio
-async def test_retry_count_waits_for_handler_after_backoff_and_rate_limit():
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_retry_count_waits_for_handler_after_backoff_and_rate_limit(retry_mode):
     delayed = asyncio.Event()
     retry_rate_wait = asyncio.Event()
     release = asyncio.Event()
@@ -107,12 +108,22 @@ async def test_retry_count_waits_for_handler_after_backoff_and_rate_limit():
         delayed.set()
         return 0.02
 
-    engine = Aqute(handler, 1, retry_count=1, retry_delay=delay, rate_limiter=Limiter())
+    engine = Aqute(
+        handler,
+        1,
+        retry_count=1,
+        retry_delay=delay,
+        rate_limiter=Limiter(),
+        retry_mode=retry_mode,
+    )
     async with asyncio.timeout(1):
         async with engine:
             await engine.add_task(7)
             await delayed.wait()
-            assert engine.counters == AquteCounters(0, 1, 0, 0, 0)
+            if retry_mode == "inline":
+                assert engine.counters == AquteCounters(0, 1, 0, 0, 0)
+            else:
+                assert engine.counters == AquteCounters(1, 0, 0, 0, 0)
             await retry_rate_wait.wait()
             assert engine.counters == AquteCounters(0, 1, 0, 0, 0)
             release.set()

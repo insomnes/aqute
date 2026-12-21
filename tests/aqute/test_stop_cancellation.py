@@ -55,7 +55,8 @@ async def test_stop_preserves_the_callers_deadline(kind):
 
 
 @pytest.mark.asyncio
-async def test_stream_context_exit_preserves_the_callers_deadline():
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_stream_context_exit_preserves_the_callers_deadline(retry_mode):
     """A deadline during source cleanup must propagate from context exit."""
     release = asyncio.Event()
     cleaning = asyncio.Event()
@@ -75,7 +76,7 @@ async def test_stream_context_exit_preserves_the_callers_deadline():
     async def handle(value: int) -> int:
         return value
 
-    engine = Aqute(handle, 1)
+    engine = Aqute(handle, 1, retry_mode=retry_mode)
 
     async def close_with_deadline():
         deadline = asyncio.timeout(None)

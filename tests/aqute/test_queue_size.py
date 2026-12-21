@@ -121,8 +121,9 @@ async def test_default_input_capacity(workers_count):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capacity", [None, 3])
 @pytest.mark.parametrize("use_priority_queue", [False, True])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_full_input_before_start_rejects_without_admitting(
-    capacity, use_priority_queue
+    capacity, use_priority_queue, retry_mode
 ):
     """Pre-start overflow raises promptly and leaves accepted work intact."""
 
@@ -130,7 +131,11 @@ async def test_full_input_before_start_rejects_without_admitting(
         return value * 2
 
     engine = Aqute(
-        double, 2, input_task_queue_size=capacity, use_priority_queue=use_priority_queue
+        double,
+        2,
+        input_task_queue_size=capacity,
+        use_priority_queue=use_priority_queue,
+        retry_mode=retry_mode,
     )
     limit = 2 if capacity is None else capacity
     async with asyncio.timeout(1):

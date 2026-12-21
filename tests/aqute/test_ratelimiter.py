@@ -3,7 +3,7 @@ from time import perf_counter
 
 import pytest
 
-from aqute import Aqute
+from aqute import Aqute, AquteTask
 from aqute.ratelimiter import (
     PerWorkerRateLimiter,
     RandomizedIntervalRateLimiter,
@@ -62,3 +62,68 @@ async def test_with_ratelimiter(rl_name: str):
             handler_starts[i] - handler_starts[i - 5] >= 0.2
             for i in range(5, len(handler_starts))
         )
+
+
+class QuotaExhaustedError(Exception):
+    pass
+
+
+class QuotaLimiter:
+    def __init__(self, remaining: int):
+        self.remaining = remaining
+        self.acquisitions: list[tuple[str, AquteTask | None]] = []
+
+    def __len__(self) -> int:
+        return self.remaining
+
+    async def acquire(self, name: str = "", task: AquteTask | None = None) -> None:
+        self.acquisitions.append((name, task))
+        if self.remaining == 0:
+            raise QuotaExhaustedError
+        self.remaining -= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_quota", [0, 1])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_falsey_limiter_enforces_quota_on_every_attempt(
+    initial_quota: int, retry_mode
+):
+    limiter = QuotaLimiter(initial_quota)
+    calls = []
+
+    async def handler(item: int) -> int:
+        calls.append(item)
+        raise ValueError("retryable")
+
+    aqute = Aqute(
+        handler, 1, rate_limiter=limiter, retry_count=1, retry_mode=retry_mode
+    )
+
+    async with asyncio.timeout(2):
+        with pytest.raises(ExceptionGroup) as caught:
+            await aqute.process_all([1])
+
+    assert len(caught.value.exceptions) == 1
+    assert isinstance(caught.value.exceptions[0], QuotaExhaustedError)
+    assert calls == [1] * initial_quota
+    assert len(limiter.acquisitions) == initial_quota + 1
+    assert not aqute.drain_results()
+
+
+@pytest.mark.asyncio
+async def test_none_limiter_allows_initial_attempt_and_retry():
+    calls = []
+
+    async def handler(item: int) -> int:
+        calls.append(item)
+        if len(calls) == 1:
+            raise ValueError("retryable")
+        return item
+
+    aqute = Aqute(handler, 1, rate_limiter=None, retry_count=1)
+    async with asyncio.timeout(2):
+        (result,) = await aqute.process_all([1])
+
+    assert result.unwrap() == 1
+    assert calls == [1, 1]

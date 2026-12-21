@@ -6,10 +6,11 @@ from aqute import Aqute
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 @pytest.mark.parametrize("cancel_blocked", [False, True])
 @pytest.mark.parametrize("use_priority_queue", [False, True])
 async def test_concurrent_generated_ids_match_completed_inputs(
-    cancel_blocked: bool, use_priority_queue: bool
+    cancel_blocked: bool, use_priority_queue: bool, retry_mode
 ):
     """Blocked submissions keep distinct result IDs, including after cancellation."""
     started = asyncio.Event()
@@ -24,6 +25,7 @@ async def test_concurrent_generated_ids_match_completed_inputs(
         handle,
         1,
         input_task_queue_size=1,
+        retry_mode=retry_mode,
         result_queue=asyncio.Queue(0),
         use_priority_queue=use_priority_queue,
     )

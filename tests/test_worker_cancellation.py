@@ -9,8 +9,9 @@ from aqute import Aqute, AquteError
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workers_count", [1, 2])
 @pytest.mark.parametrize("task_timeout_seconds", [None, 10])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_cancelled_handler_operation_terminates_process_all(
-    workers_count, task_timeout_seconds
+    workers_count, task_timeout_seconds, retry_mode
 ):
     """A cancelled dependency fails the run without retries and cleans siblings."""
     tasks_before = asyncio.all_tasks()
@@ -39,6 +40,7 @@ async def test_cancelled_handler_operation_terminates_process_all(
         handler,
         workers_count,
         retry_count=2,
+        retry_mode=retry_mode,
         task_timeout_seconds=task_timeout_seconds,
     )
     operation = asyncio.create_task(engine.process_all([1, 2]))

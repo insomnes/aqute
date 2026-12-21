@@ -40,22 +40,25 @@ async def test_invalid_submission_batch_does_not_consume_input(collect, batch_si
 @pytest.mark.parametrize("collect", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("batch_size", [None, 4])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_submission_batch_gives_ready_coroutines_a_turn(
-    collect, asynchronous, batch_size
+    collect, asynchronous, batch_size, retry_mode
 ):
     """Even unbounded submission must give ready coroutines a turn after a batch."""
     produced = 0
-    observer = None
+    first_batch_size = None
 
-    async def observe():
-        return produced
+    def observe():
+        nonlocal first_batch_size
+        first_batch_size = produced
 
     def source():
-        nonlocal produced, observer
+        nonlocal produced
         for value in range(9):
             produced += 1
-            if observer is None:
-                observer = asyncio.create_task(observe())
+            if produced == 1:
+                # An eager task would run immediately, before the producer yields.
+                asyncio.get_running_loop().call_soon(observe)
             yield value
 
     async def async_source():
@@ -64,15 +67,20 @@ async def test_submission_batch_gives_ready_coroutines_a_turn(
 
     items = async_source() if asynchronous else source()
     options = {} if batch_size is None else {"submission_batch_size": batch_size}
-    engine = Aqute(echo, 2, input_task_queue_size=0, result_queue=asyncio.Queue(0))
+    engine = Aqute(
+        echo,
+        2,
+        input_task_queue_size=0,
+        result_queue=asyncio.Queue(0),
+        retry_mode=retry_mode,
+    )
     async with asyncio.timeout(1):
         if collect:
             results = await engine.process_all(items, **options)
         else:
             async with engine.iter_results(items, **options) as stream:
                 results = [result async for result in stream]
-        assert observer is not None
-        assert await observer == (1 if batch_size is None else batch_size)
+        assert first_batch_size == (1 if batch_size is None else batch_size)
     assert [
         result.result for result in sorted(results, key=lambda task: task.data)
     ] == list(range(9))
@@ -166,7 +174,10 @@ async def test_iterator_yields_in_completion_order(batch_size):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("manual", "batch_size"), [(True, 1), (False, 1), (False, 32)])
-async def test_slow_consumption_bounds_production_and_handlers(manual, batch_size):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_slow_consumption_bounds_production_and_handlers(
+    manual, batch_size, retry_mode
+):
     # I + 2R + W + 3 includes a producer item and the currently yielded result.
     bound = 1 + 2 * 1 + 2 + 3
     produced = 0
@@ -190,7 +201,13 @@ async def test_slow_consumption_bounds_production_and_handlers(manual, batch_siz
         handled += 1
         return value
 
-    engine = Aqute(handler, 2, input_task_queue_size=1, result_queue=asyncio.Queue(1))
+    engine = Aqute(
+        handler,
+        2,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+        retry_mode=retry_mode,
+    )
     async with asyncio.timeout(2):
         if manual:
             async with engine:
@@ -236,13 +253,19 @@ async def test_slow_consumption_bounds_production_and_handlers(manual, batch_siz
 @pytest.mark.asyncio
 @pytest.mark.parametrize("priority", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 32])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_retries_complete_with_slow_consumption_and_bounded_queues(
-    priority, batch_size
+    priority, batch_size, retry_mode
 ):
     attempts = Counter()
+    active = set()
 
     async def handler(value: int) -> int:
+        assert value not in active
+        active.add(value)
         attempts[value] += 1
+        await asyncio.sleep(0)
+        active.remove(value)
         if attempts[value] < 3:
             raise ValueError("retry")
         return value
@@ -251,6 +274,7 @@ async def test_retries_complete_with_slow_consumption_and_bounded_queues(
         handler,
         2,
         retry_count=2,
+        retry_mode=retry_mode,
         input_task_queue_size=1,
         result_queue=asyncio.Queue(1),
         use_priority_queue=priority,
@@ -268,6 +292,7 @@ async def test_retries_complete_with_slow_consumption_and_bounded_queues(
         result.result for result in sorted(results, key=lambda task: task.data)
     ] == list(range(20))
     assert attempts == Counter({value: 3 for value in range(20)})
+    assert not active
 
 
 @pytest.mark.asyncio
@@ -309,8 +334,9 @@ async def test_source_failure_cancels_active_handler(batch_size, collect):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 32])
 @pytest.mark.parametrize("consumer_error", [False, True])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_context_exit_cleans_source_and_handler(
-    asynchronous, batch_size, consumer_error
+    asynchronous, batch_size, consumer_error, retry_mode
 ):
     """Break or consumer failure must await cleanup and allow engine reuse."""
     started = asyncio.Event()
@@ -341,7 +367,13 @@ async def test_context_exit_cleans_source_and_handler(
             await asyncio.sleep(0)
             source_closed.set()
 
-    engine = Aqute(handler, 1, input_task_queue_size=1, result_queue=asyncio.Queue(1))
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode=retry_mode,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+    )
     items = async_source() if asynchronous else source()
 
     async def consume():
@@ -373,7 +405,10 @@ async def test_context_exit_cleans_source_and_handler(
 @pytest.mark.parametrize(
     ("collect", "consume_result"), [(True, False), (False, False), (False, True)]
 )
-async def test_cancelling_helper_cleans_waiting_source(collect, consume_result):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_cancelling_helper_cleans_waiting_source(
+    collect, consume_result, retry_mode
+):
     """Cancellation during iteration or consumption awaits source/handler cleanup."""
     started = asyncio.Event()
     cleaned = asyncio.Event()
@@ -401,7 +436,7 @@ async def test_cancelling_helper_cleans_waiting_source(collect, consume_result):
             await asyncio.sleep(0)
             cleaned.set()
 
-    engine = Aqute(handler, 1)
+    engine = Aqute(handler, 1, retry_mode=retry_mode)
 
     async def consume():
         if collect:
