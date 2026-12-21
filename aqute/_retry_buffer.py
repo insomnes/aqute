@@ -18,6 +18,8 @@ class _RetryBuffer(Generic[TData, TResult]):
         self._sequence = count()
         self._reserved = 0
         self._changed = asyncio.Event()
+        self._ready_available = asyncio.Semaphore(0)
+        self._deadline_changed = asyncio.Event()
         self._closed = False
 
     def _make_ready(
@@ -27,6 +29,7 @@ class _RetryBuffer(Generic[TData, TResult]):
         heapq.heappush(
             self._ready, (priority, next(self._sequence), task, failed_attempts)
         )
+        self._ready_available.release()
 
     def _promote_due(self, now: float) -> None:
         while self._delayed and self._delayed[0][0] <= now:
@@ -51,7 +54,6 @@ class _RetryBuffer(Generic[TData, TResult]):
             return False
         self._reserved += 1
         self._make_ready(task, 0)
-        self._changed.set()
         return True
 
     async def put(self, task: AquteTask[TData, TResult]) -> None:
@@ -61,22 +63,27 @@ class _RetryBuffer(Generic[TData, TResult]):
 
     async def get(self) -> tuple[AquteTask[TData, TResult], int]:
         loop = asyncio.get_running_loop()
+        self._promote_due(loop.time())
+        await self._ready_available.acquire()
+        # A new deadline can expire while this worker waits for a ready slot.
+        self._promote_due(loop.time())
+        _, _, task, failed_attempts = heapq.heappop(self._ready)
+        self._changed.set()
+        return task, failed_attempts
+
+    async def run_deadlines(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
-            # Inspect, clear, and start waiting without yielding in between.
             self._promote_due(loop.time())
-            if self._ready:
-                _, _, task, failed_attempts = heapq.heappop(self._ready)
-                self._changed.set()
-                return task, failed_attempts
-            self._changed.clear()
+            self._deadline_changed.clear()
             if self._delayed:
                 try:
                     async with asyncio.timeout_at(self._delayed[0][0]):
-                        await self._changed.wait()
+                        await self._deadline_changed.wait()
                 except TimeoutError:
                     pass
             else:
-                await self._changed.wait()
+                await self._deadline_changed.wait()
 
     def retry(
         self, task: AquteTask[TData, TResult], failed_attempts: int, delay: float
@@ -85,12 +92,13 @@ class _RetryBuffer(Generic[TData, TResult]):
         self._promote_due(now)
         if delay == 0:
             self._make_ready(task, failed_attempts)
-        else:
-            heapq.heappush(
-                self._delayed,
-                (now + delay, next(self._sequence), task, failed_attempts),
-            )
-        self._changed.set()
+            return
+        deadline = now + delay
+        if not self._delayed or deadline < self._delayed[0][0]:
+            self._deadline_changed.set()
+        heapq.heappush(
+            self._delayed, (deadline, next(self._sequence), task, failed_attempts)
+        )
 
     def task_done(self) -> None:
         self._reserved -= 1

@@ -356,3 +356,101 @@ def test_rejects_unknown_retry_mode():
 
     with pytest.raises(ValueError, match="retry_mode"):
         Aqute(handler, 1, retry_mode=cast(Literal["inline", "requeue"], "unknown"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_load", [False, True])
+async def test_shutdown_does_not_dispatch_ready_work_during_retry_delay(cancel_load):
+    delayed = asyncio.Event()
+    calls = []
+
+    async def handler(value: str) -> str:
+        calls.append(value)
+        if value == "A":
+            raise ValueError("retry")
+        return value
+
+    def delay(_attempt: int, _error: Exception) -> float:
+        delayed.set()
+        return 60
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=delay,
+        input_task_queue_size=2,
+    )
+    async with asyncio.timeout(2):
+        await engine.add_task("A")
+        await engine.add_task("B")
+        load = engine.start()
+        try:
+            await delayed.wait()
+            assert engine.counters.pending == 2
+            assert engine.counters.running == 0
+            if cancel_load:
+                load.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await load
+        finally:
+            await engine.stop()
+
+        assert calls == ["A"]
+        assert not engine.drain_results()
+        (result,) = await engine.process_all(["C"])
+
+    assert result.unwrap() == "C"
+    assert calls == ["A", "C"]
+
+
+@pytest.mark.asyncio
+async def test_independent_work_keeps_the_same_deadline_timer(monkeypatch):
+    loop = asyncio.get_running_loop()
+    call_at = loop.call_at
+    long_deadline = loop.time() + 60
+    armed = asyncio.Event()
+    registrations = []
+    calls = Counter()
+
+    def count_deadline(when, callback, *args, **kwargs):
+        if when >= long_deadline:
+            registrations.append(when)
+            armed.set()
+        return call_at(when, callback, *args, **kwargs)
+
+    async def handler(value: int) -> int:
+        calls[value] += 1
+        if value in (0, 101) and calls[value] == 1:
+            raise ValueError(str(value))
+        return value
+
+    def delay(_attempt: int, error: Exception) -> float:
+        return 300 if str(error) == "0" else 0.02
+
+    engine = Aqute(
+        handler,
+        64,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=delay,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+    )
+    monkeypatch.setattr(loop, "call_at", count_deadline)
+    async with asyncio.timeout(3), engine:
+        await engine.add_task(0)
+        await armed.wait()
+        for value in range(1, 101):
+            await engine.add_task(value)
+            assert (await engine.get_result()).unwrap() == value
+
+        assert engine.counters.pending == 1
+        assert engine.counters.running == engine.counters.retries == 0
+        assert len(registrations) == 1
+
+        # A closer deadline replaces the existing timer and fires first.
+        await engine.add_task(101)
+        assert (await engine.get_result()).unwrap() == 101
+        assert calls[0] == 1 and calls[101] == 2

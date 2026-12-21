@@ -379,3 +379,33 @@ async def test_retry_limiter_failure_reaches_blocked_producer():
 
     assert calls == [0, 1]
     assert not engine.drain_results()
+
+
+@pytest.mark.asyncio
+async def test_permit_released_as_stop_starts_does_not_start_handler():
+    acquiring = asyncio.Event()
+    grant = asyncio.Event()
+    calls = []
+
+    class Gate:
+        async def acquire(self, name="", task=None):  # noqa: ARG002
+            acquiring.set()
+            await grant.wait()
+
+    async def handler(value: int) -> int:
+        calls.append(value)
+        return value
+
+    engine = Aqute(handler, 1, retry_mode="requeue", rate_limiter=Gate())
+    async with asyncio.timeout(2):
+        engine.start()
+        try:
+            await engine.add_task(1)
+            await acquiring.wait()
+            # Wake the worker before stop propagates cancellation to its task.
+            grant.set()
+        finally:
+            await engine.stop()
+
+    assert not calls
+    assert not engine.drain_results()

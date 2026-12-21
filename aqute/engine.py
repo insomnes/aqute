@@ -647,7 +647,7 @@ class Aqute(Generic[TData, TResult]):
                 self._foreman._counters.reset()
 
     async def _run_load(self) -> None:
-        self._foreman.start()
+        self._foreman.start(_owner=asyncio.current_task())
         try:
             await self._wait_till_can_start()
             while self._should_proceed():

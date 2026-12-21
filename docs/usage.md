@@ -390,8 +390,8 @@ choose unlimited input explicitly. Stop producers before signalling completion.
 
 | Counter | Meaning |
 | --- | --- |
-| `pending` | Admitted tasks awaiting a worker; excludes blocked submissions. |
-| `running` | Occupied workers, including rate-limit, retry-delay, and result-publication waits. |
+| `pending` | Admitted tasks awaiting a worker, including delayed and ready requeues. Excludes blocked submissions. |
+| `running` | Occupied workers, including rate-limit waits, inline retry delays, and result-publication waits. |
 | `succeeded` | Terminal successful handler outcomes. |
 | `failed` | Terminal failed handler outcomes after retry rules; excludes cancelled work. |
 | `retries` | Additional handler invocations that started; excludes retries still waiting. |

@@ -54,6 +54,7 @@ class Worker(Generic[TData, TResult]):
         self._results_changed = _results_changed
         self._retry_buffer = _retry_buffer
         self._shutdown_requested: asyncio.Event | None = None
+        self._dispatch_stopped: Callable[[], bool] | None = None
 
     async def run(self) -> None:
         buffer = self._retry_buffer
@@ -61,7 +62,9 @@ class Worker(Generic[TData, TResult]):
             if buffer is None:
                 task, failed_attempts = await self.input_q.get(), 0
             else:
+                self._check_dispatch()
                 task, failed_attempts = await buffer.get()
+                self._check_dispatch()
             requeued = False
             self._counters.running += 1
             try:
@@ -75,7 +78,9 @@ class Worker(Generic[TData, TResult]):
             except asyncio.CancelledError as exc:
                 worker = asyncio.current_task()
                 assert worker is not None
-                if worker.cancelling():
+                if worker.cancelling() or (
+                    self._dispatch_stopped is not None and self._dispatch_stopped()
+                ):
                     raise
                 # TaskGroup ignores child cancellation. Fail the run when an
                 # awaited operation cancels without a request to stop this worker.
@@ -149,6 +154,7 @@ class Worker(Generic[TData, TResult]):
     ) -> None:
         if self.rate_limiter is not None:
             await self.rate_limiter.acquire(name=self.name, task=task)
+            self._check_dispatch()
         timeout: asyncio.Timeout | None = None
         try:
             if self.task_timeout_seconds is not None and self.task_timeout_seconds <= 0:
@@ -179,6 +185,10 @@ class Worker(Generic[TData, TResult]):
                 f"{exc.__class__}: {exc}"
             )
             task.error = exc
+
+    def _check_dispatch(self) -> None:
+        if self._dispatch_stopped is not None and self._dispatch_stopped():
+            raise asyncio.CancelledError
 
 
 class Foreman(Generic[TData, TResult]):
@@ -260,7 +270,7 @@ class Foreman(Generic[TData, TResult]):
         self._closing = asyncio.Event()
         self.reset()
 
-    def start(self) -> None:
+    def start(self, *, _owner: asyncio.Task[None] | None = None) -> None:
         """Start worker asyncio tasks on the running event loop.
 
         Repeated calls do not start another group before cleanup resets it.
@@ -270,7 +280,7 @@ class Foreman(Generic[TData, TResult]):
         """
         if self._worker_run is None:
             self._worker_run = asyncio.create_task(
-                self._run_workers(), name="aqute-workers"
+                self._run_workers(_owner), name="aqute-workers"
             )
             changed = self._results_changed
             self._worker_run.add_done_callback(lambda _: changed.set())
@@ -456,10 +466,23 @@ class Foreman(Generic[TData, TResult]):
         self._worker_run = None
         self._closing = asyncio.Event()
 
-    async def _run_workers(self) -> None:
+    async def _run_workers(self, owner: asyncio.Task[None] | None) -> None:
         shutdown_requested = asyncio.Event()
+        supervisor = asyncio.current_task()
+        assert supervisor is not None
+
+        def dispatch_stopped() -> bool:
+            # The owner can be cancelled before TaskGroup can cancel the workers.
+            return (
+                shutdown_requested.is_set()
+                or supervisor.cancelling() > 0
+                or (owner is not None and owner.cancelling() > 0)
+            )
+
         for worker in self._workers:
             worker._shutdown_requested = shutdown_requested
+            if self._retry_buffer is not None:
+                worker._dispatch_stopped = dispatch_stopped
 
         async def run_worker(worker: Worker[TData, TResult]) -> None:
             try:
@@ -473,6 +496,8 @@ class Foreman(Generic[TData, TResult]):
             jobs = [
                 group.create_task(run_worker(w), name=w.name) for w in self._workers
             ]
+            if self._retry_buffer is not None:
+                jobs.append(group.create_task(self._retry_buffer.run_deadlines()))
             try:
                 await self._closing.wait()
                 await self._input_queue.join()
