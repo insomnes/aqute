@@ -456,6 +456,8 @@ class Aqute(Generic[TData, TResult]):
                             raise
                         raise AquteError("Load was cancelled; call stop first") from exc
                 finally:
+                    # Source cleanup can resume a worker before the load stops.
+                    self._foreman._stop_dispatch()
                     producer.cancel()
                     caller = asyncio.current_task()
                     assert caller is not None

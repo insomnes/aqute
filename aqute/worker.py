@@ -14,6 +14,10 @@ from aqute.task import AquteTask, AquteTaskQueueType, TData, TResult
 logger = logging.getLogger("aqute.worker")
 
 
+class _DispatchStoppedError(Exception):
+    """Worker exit when the run has stopped dispatching attempts."""
+
+
 @dataclass
 class _WorkerCounters:
     running: int = 0
@@ -54,6 +58,7 @@ class Worker(Generic[TData, TResult]):
         self._results_changed = _results_changed
         self._retry_buffer = _retry_buffer
         self._shutdown_requested: asyncio.Event | None = None
+        self._shutdown_started: Callable[[], bool] | None = None
         self._dispatch_stopped: Callable[[], bool] | None = None
 
     async def run(self) -> None:
@@ -79,7 +84,7 @@ class Worker(Generic[TData, TResult]):
                 worker = asyncio.current_task()
                 assert worker is not None
                 if worker.cancelling() or (
-                    self._dispatch_stopped is not None and self._dispatch_stopped()
+                    self._shutdown_started is not None and self._shutdown_started()
                 ):
                     raise
                 # TaskGroup ignores child cancellation. Fail the run when an
@@ -154,7 +159,7 @@ class Worker(Generic[TData, TResult]):
     ) -> None:
         if self.rate_limiter is not None:
             await self.rate_limiter.acquire(name=self.name, task=task)
-            self._check_dispatch()
+        self._check_dispatch()
         timeout: asyncio.Timeout | None = None
         try:
             if self.task_timeout_seconds is not None and self.task_timeout_seconds <= 0:
@@ -188,7 +193,7 @@ class Worker(Generic[TData, TResult]):
 
     def _check_dispatch(self) -> None:
         if self._dispatch_stopped is not None and self._dispatch_stopped():
-            raise asyncio.CancelledError
+            raise _DispatchStoppedError
 
 
 class Foreman(Generic[TData, TResult]):
@@ -465,13 +470,17 @@ class Foreman(Generic[TData, TResult]):
         ]
         self._worker_run = None
         self._closing = asyncio.Event()
+        self._dispatch_closed = False
+
+    def _stop_dispatch(self) -> None:
+        self._dispatch_closed = True
 
     async def _run_workers(self, owner: asyncio.Task[None] | None) -> None:
         shutdown_requested = asyncio.Event()
         supervisor = asyncio.current_task()
         assert supervisor is not None
 
-        def dispatch_stopped() -> bool:
+        def shutdown_started() -> bool:
             # The owner can be cancelled before TaskGroup can cancel the workers.
             return (
                 shutdown_requested.is_set()
@@ -479,14 +488,20 @@ class Foreman(Generic[TData, TResult]):
                 or (owner is not None and owner.cancelling() > 0)
             )
 
+        def dispatch_stopped() -> bool:
+            return self._dispatch_closed or shutdown_started()
+
         for worker in self._workers:
             worker._shutdown_requested = shutdown_requested
             if self._retry_buffer is not None:
+                worker._shutdown_started = shutdown_started
                 worker._dispatch_stopped = dispatch_stopped
 
         async def run_worker(worker: Worker[TData, TResult]) -> None:
             try:
                 await worker.run()
+            except _DispatchStoppedError:
+                return
             except BaseException:
                 # Publish before TaskGroup cancels sibling workers.
                 shutdown_requested.set()

@@ -454,3 +454,158 @@ async def test_independent_work_keeps_the_same_deadline_timer(monkeypatch):
         await engine.add_task(101)
         assert (await engine.get_result()).unwrap() == 101
         assert calls[0] == 1 and calls[101] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collect", [False, True])
+async def test_cancelled_helper_stops_dispatch_before_awaiting_source_cleanup(collect):
+    calls = []
+    calls_during_cleanup = []
+    source_waiting = asyncio.Event()
+    b_started = asyncio.Event()
+    release_b = asyncio.Event()
+    b_done = asyncio.Event()
+
+    async def source():
+        try:
+            for value in "ABC":
+                yield value
+            source_waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            release_b.set()
+            if b_started.is_set():
+                await b_done.wait()
+            calls_during_cleanup.extend(calls)
+
+    async def handler(value: str) -> str:
+        calls.append(value)
+        if value == "A":
+            raise ValueError("retry")
+        if value == "B":
+            b_started.set()
+            try:
+                await release_b.wait()
+            finally:
+                b_done.set()
+        return value
+
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode="requeue",
+        retry_count=1,
+        retry_delay=lambda _attempt, _error: 60,
+        input_task_queue_size=3,
+    )
+
+    async def consume() -> None:
+        if collect:
+            await engine.process_all(source())
+        else:
+            async with engine.iter_results(source()) as stream:
+                async for _ in stream:
+                    pass
+
+    async with asyncio.timeout(2):
+        operation = asyncio.create_task(consume())
+        try:
+            await source_waiting.wait()
+            await b_started.wait()
+            assert engine.counters.pending == 2
+        finally:
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+        assert calls_during_cleanup == calls == ["A", "B"]
+        assert all(task.data != "C" for task in engine.drain_results())
+        (result,) = await engine.process_all(["D"])
+
+    assert result.unwrap() == "D"
+
+
+@pytest.mark.asyncio
+async def test_source_cleanup_does_not_turn_an_inflight_error_into_a_shutdown_error():
+    calls = []
+    source_waiting = asyncio.Event()
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    finished = [asyncio.Event(), asyncio.Event()]
+
+    async def source():
+        try:
+            for value in range(3):
+                yield value
+            source_waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            # Let worker 0 finish and reach closed dispatch while worker 1 is active.
+            for i in range(2):
+                release[i].set()
+                if started[i].is_set():
+                    await finished[i].wait()
+
+    async def handler(value: int) -> int:
+        calls.append(value)
+        assert value < 2
+        started[value].set()
+        try:
+            await release[value].wait()
+            if value == 1:
+                raise RuntimeError("ordinary handler failure")
+            return value
+        finally:
+            finished[value].set()
+
+    engine = Aqute(handler, 2, retry_mode="requeue", input_task_queue_size=3)
+    async with asyncio.timeout(2):
+        operation = asyncio.create_task(engine.process_all(source()))
+        try:
+            await source_waiting.wait()
+            for entered in started:
+                await entered.wait()
+        finally:
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+
+    assert sorted(calls) == [0, 1]
+    assert finished[0].is_set() and finished[1].is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_load", [False, True])
+async def test_direct_shutdown_takes_precedence_over_dependency_cancellation(
+    cancel_load,
+):
+    dependency = asyncio.get_running_loop().create_future()
+    started = asyncio.Event()
+    calls = []
+
+    async def handler(value: int) -> int:
+        calls.append(value)
+        if value == 1:
+            started.set()
+            await dependency
+        return value
+
+    engine = Aqute(handler, 1, retry_mode="requeue", input_task_queue_size=2)
+    async with asyncio.timeout(2):
+        await engine.add_task(1)
+        await engine.add_task(2)
+        load = engine.start()
+        try:
+            await started.wait()
+            dependency.cancel()
+            if cancel_load:
+                load.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await load
+        finally:
+            await engine.stop()
+
+        assert calls == [1]
+        assert not engine.drain_results()
+        (result,) = await engine.process_all([3])
+
+    assert result.unwrap() == 3
