@@ -74,14 +74,17 @@ a result in `process_all()` or `anext(results)` prevents new handler calls.
 This includes attempts that receive a rate-limit permit during cancellation.
 The limiter can still charge the permit. Between reads, the application owns
 the yielded result. Cancelling the consumer then stops dispatch when it exits
-the context. Already started handlers can have side effects.
+the context. Already started handlers can have side effects. When the helper
+initiates shutdown, it closes dispatch and waits for source cleanup before
+cancelling the run. Source cleanup must therefore be able to finish without
+waiting for handler cancellation, even if cleanup raises an error.
 
-If the requeue producer detects a source failure, it immediately requests
-cancellation of the run, even while the consumer holds a result. A concurrent
-`finish()` reports the interrupted run as `AquteError`. The helper raises the
-source error after cleanup, on the next read or at context exit. Handler
-cleanup errors still take precedence. Normal source exhaustion lets queued
-work and delayed retries finish.
+If the producer detects a source failure before helper shutdown starts, it
+immediately requests cancellation of the requeue run, even while the consumer
+holds a result. A concurrent `finish()` reports the interrupted run as
+`AquteError`. The helper raises the source error after cleanup, on the next
+read or at context exit. Handler cleanup errors still take precedence.
+Normal source exhaustion lets queued work and delayed retries finish.
 
 Use each context and iterator once, and consume results inside the context.
 For one result at a time, call `await anext(results)` on the yielded iterator.

@@ -381,8 +381,9 @@ class Aqute(Generic[TData, TResult]):
         Source exceptions propagate after cancelling owned processing.
         In requeue mode, cancelling a pending result read prevents new handler
         calls. Between reads, consumer cancellation takes effect at context exit.
-        A detected source failure cancels the run even between reads. The next
-        read or context exit reports the failure after cleanup.
+        When the helper initiates shutdown, source cleanup precedes worker
+        cancellation. An independent source failure cancels the run even
+        between reads. The next read or context exit reports it after cleanup.
         Independently cancelled processing raises AquteError. Cancellation of
         the consuming caller propagates after cleanup unless handler cancellation
         cleanup raises an ordinary error; that error raises `ExceptionGroup`.
