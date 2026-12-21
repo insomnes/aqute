@@ -69,6 +69,20 @@ cooperate with cancellation; it cannot forcibly terminate them.
 Aqute closes started generator sources. Callers own other source resources,
 including custom iterators with `close()` or `aclose()` methods.
 
+With `retry_mode="requeue"`, a cancellation request on the task waiting for
+a result in `process_all()` or `anext(results)` prevents new handler calls.
+This includes attempts that receive a rate-limit permit during cancellation.
+The limiter can still charge the permit. Between reads, the application owns
+the yielded result. Cancelling the consumer then stops dispatch when it exits
+the context. Already started handlers can have side effects.
+
+If the requeue producer detects a source failure, it immediately requests
+cancellation of the run, even while the consumer holds a result. A concurrent
+`finish()` reports the interrupted run as `AquteError`. The helper raises the
+source error after cleanup, on the next read or at context exit. Handler
+cleanup errors still take precedence. Normal source exhaustion lets queued
+work and delayed retries finish.
+
 Use each context and iterator once, and consume results inside the context.
 For one result at a time, call `await anext(results)` on the yielded iterator.
 Do not call `aclose()` on the context; leave the `async with` block instead.

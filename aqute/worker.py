@@ -471,6 +471,20 @@ class Foreman(Generic[TData, TResult]):
         self._worker_run = None
         self._closing = asyncio.Event()
         self._dispatch_closed = False
+        self._result_waiter: tuple[asyncio.Task[Any], int] | None = None
+
+    async def _wait_for_result_change(self, changed: asyncio.Event) -> None:
+        if not self._retry_requeue:
+            await changed.wait()
+            return
+        # Each anext() can run in a different task with prior cancellations.
+        caller = asyncio.current_task()
+        assert caller is not None
+        self._result_waiter = caller, caller.cancelling()
+        try:
+            await changed.wait()
+        finally:
+            self._result_waiter = None
 
     def _stop_dispatch(self) -> None:
         self._dispatch_closed = True
@@ -489,7 +503,13 @@ class Foreman(Generic[TData, TResult]):
             )
 
         def dispatch_stopped() -> bool:
-            return self._dispatch_closed or shutdown_started()
+            # A worker can resume before the cancelled helper enters cleanup.
+            waiter = self._result_waiter
+            return (
+                self._dispatch_closed
+                or shutdown_started()
+                or (waiter is not None and waiter[0].cancelling() > waiter[1])
+            )
 
         for worker in self._workers:
             worker._shutdown_requested = shutdown_requested

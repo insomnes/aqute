@@ -326,8 +326,9 @@ async def test_source_failure_cancels_active_handler(batch_size, collect):
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 32])
 @pytest.mark.parametrize("consumer_error", [False, True])
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
 async def test_context_exit_cleans_source_and_handler(
-    asynchronous, batch_size, consumer_error
+    asynchronous, batch_size, consumer_error, retry_mode
 ):
     """Break or consumer failure must await cleanup and allow engine reuse."""
     started = asyncio.Event()
@@ -358,7 +359,13 @@ async def test_context_exit_cleans_source_and_handler(
             await asyncio.sleep(0)
             source_closed.set()
 
-    engine = Aqute(handler, 1, input_task_queue_size=1, result_queue=asyncio.Queue(1))
+    engine = Aqute(
+        handler,
+        1,
+        retry_mode=retry_mode,
+        input_task_queue_size=1,
+        result_queue=asyncio.Queue(1),
+    )
     items = async_source() if asynchronous else source()
 
     async def consume():
@@ -390,7 +397,10 @@ async def test_context_exit_cleans_source_and_handler(
 @pytest.mark.parametrize(
     ("collect", "consume_result"), [(True, False), (False, False), (False, True)]
 )
-async def test_cancelling_helper_cleans_waiting_source(collect, consume_result):
+@pytest.mark.parametrize("retry_mode", ["inline", "requeue"])
+async def test_cancelling_helper_cleans_waiting_source(
+    collect, consume_result, retry_mode
+):
     """Cancellation during iteration or consumption awaits source/handler cleanup."""
     started = asyncio.Event()
     cleaned = asyncio.Event()
@@ -418,7 +428,7 @@ async def test_cancelling_helper_cleans_waiting_source(collect, consume_result):
             await asyncio.sleep(0)
             cleaned.set()
 
-    engine = Aqute(handler, 1)
+    engine = Aqute(handler, 1, retry_mode=retry_mode)
 
     async def consume():
         if collect:

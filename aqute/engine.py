@@ -223,16 +223,21 @@ class Aqute(Generic[TData, TResult]):
         if self.aiotask_of_run_load is None:
             raise AquteError("Cannot wait for not started load")
         self.finish_submitting()
+        await self._wait_for_load(self.aiotask_of_run_load)
+        logger.debug("Aqute load task ended")
+
+    @staticmethod
+    async def _wait_for_load(load: asyncio.Task[None]) -> None:
+        """Distinguish cancellation of the caller from an interrupted run."""
         caller = asyncio.current_task()
         assert caller is not None
         cancelling = caller.cancelling()
         try:
-            await self.aiotask_of_run_load
+            await load
         except asyncio.CancelledError as exc:
             if caller.cancelling() > cancelling:
                 raise
             raise AquteError("Load was cancelled; call stop first") from exc
-        logger.debug("Aqute load task ended")
 
     async def run(self) -> None:
         """Start processing and finish work submitted before this call.
@@ -374,6 +379,10 @@ class Aqute(Generic[TData, TResult]):
         consumer exception, or cancellation. Cleanup requires cooperative sources
         and handlers. Drain retained results before reusing the engine.
         Source exceptions propagate after cancelling owned processing.
+        In requeue mode, cancelling a pending result read prevents new handler
+        calls. Between reads, consumer cancellation takes effect at context exit.
+        A detected source failure cancels the run even between reads. The next
+        read or context exit reports the failure after cleanup.
         Independently cancelled processing raises AquteError. Cancellation of
         the consuming caller propagates after cleanup unless handler cancellation
         cleanup raises an ordinary error; that error raises `ExceptionGroup`.
@@ -424,8 +433,20 @@ class Aqute(Generic[TData, TResult]):
         with self._helper_queues():
             async with self:
                 load = self.start()
+                producer_stopping = False
+
+                def producer_failed() -> None:
+                    nonlocal producer_stopping
+                    if self._foreman._retry_requeue and not producer_stopping:
+                        # The consumer may be suspended at yield indefinitely.
+                        producer_stopping = True
+                        if not load.done() and not load.cancelling():
+                            load.cancel()
+
                 producer = asyncio.create_task(
-                    self._produce_tasks(tasks_data, submission_batch_size),
+                    self._produce_tasks(
+                        tasks_data, submission_batch_size, producer_failed
+                    ),
                     name="aqute-producer",
                 )
                 changed = self._results_changed
@@ -433,7 +454,7 @@ class Aqute(Generic[TData, TResult]):
                 exposed = 0
                 try:
                     while not producer.done() or exposed < self._added_tasks_count:
-                        if producer.done():
+                        if producer.done() or producer_stopping:
                             await producer
                         if not self.result_queue.empty():
                             exposed += 1
@@ -444,21 +465,16 @@ class Aqute(Generic[TData, TResult]):
                                 raise AquteError("Load was cancelled; call stop first")
                             await load
                         changed.clear()
-                        await changed.wait()
+                        await self._foreman._wait_for_result_change(changed)
                     await producer
-                    caller = asyncio.current_task()
-                    assert caller is not None
-                    cancelling = caller.cancelling()
-                    try:
-                        await load
-                    except asyncio.CancelledError as exc:
-                        if caller.cancelling() > cancelling:
-                            raise
-                        raise AquteError("Load was cancelled; call stop first") from exc
+                    await self._wait_for_load(load)
                 finally:
                     # Source cleanup can resume a worker before the load stops.
                     self._foreman._stop_dispatch()
-                    producer.cancel()
+                    # Let a failing producer finish closing its source.
+                    if not producer_stopping:
+                        producer_stopping = True
+                        producer.cancel()
                     caller = asyncio.current_task()
                     assert caller is not None
                     cancelling = caller.cancelling()
@@ -486,32 +502,41 @@ class Aqute(Generic[TData, TResult]):
         self,
         tasks_data: Iterable[TData] | AsyncIterable[TData],
         submission_batch_size: int,
+        on_failure: Callable[[], None],
     ) -> None:
         remaining = submission_batch_size
-        if isinstance(tasks_data, AsyncIterable):
-            source = aiter(tasks_data)
-            try:
-                async for data in source:
+        async_source = None
+        source = None
+        try:
+            if isinstance(tasks_data, AsyncIterable):
+                async_source = aiter(tasks_data)
+                async for data in async_source:
                     await self.add_task(data)
                     remaining -= 1
                     if remaining == 0:
                         remaining = submission_batch_size
                         await asyncio.sleep(0)
-            finally:
-                if isinstance(source, AsyncGenerator):
-                    await source.aclose()
-        else:
-            source = iter(tasks_data)
-            try:
+            else:
+                source = iter(tasks_data)
                 for data in source:
                     await self.add_task(data)
                     remaining -= 1
                     if remaining == 0:
                         remaining = submission_batch_size
                         await asyncio.sleep(0)
-            finally:
-                if isinstance(source, Generator):
+        except BaseException:
+            # Close dispatch before aclose() can suspend.
+            on_failure()
+            raise
+        finally:
+            try:
+                if isinstance(async_source, AsyncGenerator):
+                    await async_source.aclose()
+                elif isinstance(source, Generator):
                     source.close()
+            except BaseException:
+                on_failure()
+                raise
         self.finish_submitting()
 
     async def process_all(
@@ -531,6 +556,8 @@ class Aqute(Generic[TData, TResult]):
         cancellation propagate after cooperative cleanup. Handler errors during
         cancellation cleanup raise `ExceptionGroup`, including after caller
         cancellation. The engine stops before returning.
+        In requeue mode, a cancellation request while waiting for results or
+        a detected source failure prevents new handler calls.
 
         Args:
             tasks_data: Finite synchronous or asynchronous iterable of handler inputs.
@@ -626,12 +653,15 @@ class Aqute(Generic[TData, TResult]):
         """
         try:
             if self.aiotask_of_run_load is not None:
-                self.aiotask_of_run_load.cancel()
+                load = self.aiotask_of_run_load
+                # A failed requeue producer can already be cancelling this run.
+                if not self._foreman._retry_requeue or not load.cancelling():
+                    load.cancel()
                 caller = asyncio.current_task()
                 assert caller is not None
                 cancelling = caller.cancelling()
                 try:
-                    await self.aiotask_of_run_load
+                    await load
                 except asyncio.CancelledError:
                     if caller.cancelling() > cancelling:
                         raise
